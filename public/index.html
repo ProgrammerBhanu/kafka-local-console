@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Kafka Local Console</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div>
+            <strong>Kafka Local Console</strong>
+            <span>localhost workspace</span>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span id="connectionBadge" class="status-badge neutral">Disconnected</span>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <aside class="rail">
+          <section class="panel">
+            <form id="connectionForm" class="stack">
+              <label for="brokers">Broker</label>
+              <input id="brokers" name="brokers" autocomplete="off" value="localhost:9092">
+              <button class="primary" type="submit">Connect</button>
+            </form>
+          </section>
+
+          <section class="panel topics-panel">
+            <div class="panel-header">
+              <h2>Topics</h2>
+              <div class="panel-actions">
+                <button id="refreshTopics" class="ghost" type="button">Refresh</button>
+                <button id="deleteTopic" class="danger-ghost" type="button" disabled>Delete</button>
+              </div>
+            </div>
+            <div id="topicList" class="topic-list" aria-live="polite"></div>
+            <form id="createTopicForm" class="topic-create">
+              <input id="newTopic" name="newTopic" autocomplete="off" placeholder="new-topic">
+              <div class="inline-fields">
+                <input id="newPartitions" name="newPartitions" type="number" min="1" value="1" aria-label="Partitions">
+                <input id="newReplication" name="newReplication" type="number" min="1" value="1" aria-label="Replication factor">
+              </div>
+              <button class="secondary" type="submit">Create Topic</button>
+            </form>
+          </section>
+        </aside>
+
+        <section class="workbench">
+          <nav class="tabs" aria-label="Workspace tabs">
+            <button class="tab active" type="button" data-tab="producer">Producer</button>
+            <button class="tab" type="button" data-tab="consumer">Consumer</button>
+            <button class="tab" type="button" data-tab="events">Activity</button>
+          </nav>
+
+          <section id="producerPanel" class="tab-panel active">
+            <form id="producerForm" class="producer-grid">
+              <section class="panel editor-panel">
+                <div class="panel-header">
+                  <h2>Produce Event</h2>
+                  <div class="segmented" role="group" aria-label="Value format">
+                    <label>
+                      <input type="radio" name="valueFormat" value="json" checked>
+                      <span>JSON</span>
+                    </label>
+                    <label>
+                      <input type="radio" name="valueFormat" value="string">
+                      <span>String</span>
+                    </label>
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <label>
+                    <span>Topic</span>
+                    <select id="producerTopic" name="topic" required>
+                      <option value="">Connect to load topics</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>Key</span>
+                    <input id="messageKey" name="key" autocomplete="off" placeholder="order-1001">
+                  </label>
+                  <label>
+                    <span>Partition</span>
+                    <input id="partition" name="partition" type="number" min="0" placeholder="auto">
+                  </label>
+                </div>
+                <label class="editor-label" for="messageValue">Value</label>
+                <textarea id="messageValue" name="value" spellcheck="false">{
+  "eventId": "evt-1001",
+  "type": "order.created",
+  "createdAt": "2026-05-21T12:00:00.000Z",
+  "payload": {
+    "orderId": "ORD-123",
+    "amount": 42.5
+  }
+}</textarea>
+              </section>
+
+              <section class="panel side-panel">
+                <div class="panel-header compact-header">
+                  <h2>Headers</h2>
+                  <button id="addHeader" class="secondary compact-button" type="button">Add</button>
+                </div>
+                <div id="headerRows" class="header-rows" aria-label="Kafka headers"></div>
+                <label for="acks">Acks</label>
+                <select id="acks" name="acks">
+                  <option value="-1">All replicas</option>
+                  <option value="1">Leader only</option>
+                  <option value="0">Fire and forget</option>
+                </select>
+                <button class="primary produce-button" type="submit">Produce</button>
+                <div id="produceResult" class="result-box" aria-live="polite"></div>
+              </section>
+            </form>
+          </section>
+
+          <section id="consumerPanel" class="tab-panel">
+            <section class="panel consumer-controls">
+              <div class="form-grid consumer-form">
+                <label>
+                  <span>Topic</span>
+                  <select id="consumerTopic">
+                    <option value="">Connect to load topics</option>
+                  </select>
+                </label>
+                <label>
+                  <span>Group ID</span>
+                  <input id="groupId" autocomplete="off">
+                </label>
+                <label class="toggle">
+                  <input id="fromBeginning" type="checkbox">
+                  <span>From beginning</span>
+                </label>
+                <label class="toggle">
+                  <input id="autoScroll" type="checkbox" checked>
+                  <span>Auto-scroll</span>
+                </label>
+              </div>
+              <div class="button-row">
+                <button id="startConsumer" class="primary" type="button">Start</button>
+                <button id="stopConsumer" class="secondary" type="button" disabled>Stop</button>
+                <button id="checkOffsets" class="secondary" type="button">Check Offsets</button>
+                <button id="clearMessages" class="ghost" type="button">Clear</button>
+              </div>
+              <div id="topicOffsets" class="offset-summary" aria-live="polite"></div>
+            </section>
+
+            <section class="consumer-grid">
+              <section class="panel stream-panel">
+                <div class="panel-header">
+                  <h2>Messages</h2>
+                  <input id="messageFilter" class="filter" autocomplete="off" placeholder="filter">
+                </div>
+                <div id="messageStream" class="message-stream" aria-live="polite"></div>
+              </section>
+              <aside class="panel detail-panel">
+                <h2>Selected Message</h2>
+                <pre id="messageDetail">{}</pre>
+              </aside>
+            </section>
+          </section>
+
+          <section id="eventsPanel" class="tab-panel">
+            <section class="panel activity-panel">
+              <div class="panel-header">
+                <h2>Activity</h2>
+                <button id="clearActivity" class="ghost" type="button">Clear</button>
+              </div>
+              <div id="activityLog" class="activity-log"></div>
+            </section>
+          </section>
+        </section>
+      </main>
+    </div>
+
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>
