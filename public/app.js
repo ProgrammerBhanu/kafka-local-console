@@ -1,7 +1,34 @@
+import {
+  PRODUCER_EVENT_SLOTS,
+  clearProducerEventsFor,
+  isProducerHistoryStorageKey,
+  loadProducerHistoryState,
+  nextAvailableProducerSlot,
+  normalizeProducerEvent,
+  producerSlotsFor,
+  storeProducerHistory,
+  upsertProducerEventSlot
+} from './producer-history.js';
+
+const PRODUCER_HISTORY_LOCK = 'kafka-local-console.producer-events.v2';
+
+function readProducerHistoryState() {
+  return loadProducerHistoryState(undefined, {
+    persistMigration: false
+  });
+}
+
+const initialProducerHistory = readProducerHistoryState();
+
 const state = {
   brokers: 'localhost:9092',
   topics: [],
   selectedTopic: '',
+  producerHistory: initialProducerHistory.events,
+  pendingProducerEvents: [],
+  producerSlotNotice: '',
+  producerStorageNotice: initialProducerHistory.warning,
+  selectedProducerSlot: null,
   messages: [],
   selectedMessageId: null,
   consumer: null
@@ -16,6 +43,7 @@ const els = {
   checkOffsets: document.querySelector('#checkOffsets'),
   clearActivity: document.querySelector('#clearActivity'),
   clearMessages: document.querySelector('#clearMessages'),
+  clearProducerHistory: document.querySelector('#clearProducerHistory'),
   connectionBadge: document.querySelector('#connectionBadge'),
   connectionForm: document.querySelector('#connectionForm'),
   consumerTopic: document.querySelector('#consumerTopic'),
@@ -30,11 +58,14 @@ const els = {
   messageStream: document.querySelector('#messageStream'),
   messageValue: document.querySelector('#messageValue'),
   newPartitions: document.querySelector('#newPartitions'),
+  newProducerEvent: document.querySelector('#newProducerEvent'),
   newReplication: document.querySelector('#newReplication'),
   newTopic: document.querySelector('#newTopic'),
   partition: document.querySelector('#partition'),
   produceResult: document.querySelector('#produceResult'),
   producerForm: document.querySelector('#producerForm'),
+  producerHistory: document.querySelector('#producerHistory'),
+  producerHistoryStatus: document.querySelector('#producerHistoryStatus'),
   producerTopic: document.querySelector('#producerTopic'),
   refreshTopics: document.querySelector('#refreshTopics'),
   startConsumer: document.querySelector('#startConsumer'),
@@ -142,7 +173,525 @@ function messagePreview(value) {
   return pretty || '(empty)';
 }
 
+function producerSlotsForTopic(topic = els.producerTopic.value.trim()) {
+  if (!topic) {
+    return [];
+  }
+
+  return producerSlotsFor(state.producerHistory, state.brokers, topic);
+}
+
+function producerEventDetails(event) {
+  return JSON.stringify({
+    slot: event.slot,
+    producedAt: event.producedAt,
+    brokers: event.brokers,
+    topic: event.topic,
+    key: event.key,
+    partition: event.partition || 'auto',
+    headers: event.headers,
+    body: event.value,
+    valueFormat: event.valueFormat,
+    acks: event.acks,
+    deliveryResult: event.result
+  }, null, 2);
+}
+
+function formatDateTime(timestamp) {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) {
+    return timestamp;
+  }
+
+  return date.toLocaleString([], {
+    dateStyle: 'medium',
+    timeStyle: 'medium'
+  });
+}
+
+function renderProducerHistory() {
+  const topic = els.producerTopic.value.trim();
+  const slots = topic
+    ? producerSlotsForTopic(topic)
+    : PRODUCER_EVENT_SLOTS.map((slot) => ({ slot, event: null }));
+  const populatedSlots = slots.filter(({ event }) => event);
+  const notice = [state.producerStorageNotice, state.producerSlotNotice]
+    .filter(Boolean)
+    .join(' ');
+  els.clearProducerHistory.disabled = !populatedSlots.length;
+  els.newProducerEvent.disabled = !state.selectedProducerSlot;
+  els.producerHistoryStatus.textContent = notice;
+  els.producerHistoryStatus.hidden = !notice;
+
+  const nextAvailableSlot = topic
+    ? nextAvailableProducerSlot(state.producerHistory, state.brokers, topic)
+    : null;
+
+  els.producerHistory.innerHTML = slots.map(({ slot, event }) => {
+    const selected = state.selectedProducerSlot === slot;
+    if (!event) {
+      let badge = '<span class="producer-slot-badge empty">Empty</span>';
+      let emptyCopy = 'This slot becomes available after the earlier empty slots are filled.';
+
+      if (!topic) {
+        emptyCopy = 'Connect and select a topic to activate this slot.';
+      } else if (state.selectedProducerSlot) {
+        emptyCopy = 'Choose New / untracked before publishing if you want to fill an empty slot.';
+      } else if (slot === nextAvailableSlot) {
+        badge = '<span class="producer-slot-badge next">Next publish</span>';
+        emptyCopy = 'The next successful unselected publish will save complete event details here.';
+      }
+
+      return `
+        <article class="producer-history-card empty-slot" aria-label="Empty producer event slot ${slot}">
+          <div class="producer-history-card-header">
+            <strong>Slot ${slot}</strong>
+            ${badge}
+          </div>
+          <p class="producer-slot-empty-copy">${emptyCopy}</p>
+        </article>
+      `;
+    }
+
+    return `
+    <article class="producer-history-card ${selected ? 'selected' : ''}" aria-label="Saved producer event slot ${slot}">
+      <div class="producer-history-card-header">
+        <strong>Slot ${slot}</strong>
+        ${selected ? '<span class="producer-slot-badge selected">Selected</span>' : ''}
+        <time datetime="${escapeHtml(event.producedAt)}">${escapeHtml(formatDateTime(event.producedAt))}</time>
+      </div>
+      <dl class="producer-history-summary">
+        <div>
+          <dt>Topic</dt>
+          <dd>${escapeHtml(event.topic)}</dd>
+        </div>
+        <div>
+          <dt>Key</dt>
+          <dd>${escapeHtml(event.key || '(no key)')}</dd>
+        </div>
+        <div>
+          <dt>Partition</dt>
+          <dd>${escapeHtml(event.partition || 'auto')}</dd>
+        </div>
+        <div>
+          <dt>Headers</dt>
+          <dd>${Object.keys(event.headers).length}</dd>
+        </div>
+      </dl>
+      <p class="producer-history-preview">${escapeHtml(messagePreview(event.value))}</p>
+      <details class="producer-history-details">
+        <summary>View complete details for slot ${slot}</summary>
+        <pre>${escapeHtml(producerEventDetails(event))}</pre>
+      </details>
+      <button class="secondary" type="button" data-load-producer-slot="${slot}">${selected ? `Reload slot ${slot}` : `Load slot ${slot} into producer`}</button>
+    </article>
+  `;
+  }).join('');
+}
+
+function replaceHeaderRows(headers) {
+  els.headerRows.innerHTML = '';
+  const entries = Object.entries(headers || {});
+
+  if (!entries.length) {
+    addHeaderRow();
+    return;
+  }
+
+  entries.forEach(([key, value]) => addHeaderRow(key, value));
+}
+
+function producerEventIdentity(event) {
+  return JSON.stringify([event.brokers, event.topic, event.slot]);
+}
+
+function producerEventTime(event) {
+  const timestamp = Date.parse(event.producedAt);
+  return Number.isNaN(timestamp) ? 0 : timestamp;
+}
+
+function reconcilePendingProducerEvents(history) {
+  let events = history;
+  const pendingEvents = [];
+  let conflictCount = 0;
+
+  state.pendingProducerEvents.forEach((pendingEvent) => {
+    const identity = producerEventIdentity(pendingEvent);
+    const storedEvent = events.find((event) => producerEventIdentity(event) === identity);
+
+    if (storedEvent?.id === pendingEvent.id) {
+      return;
+    }
+
+    if (!storedEvent || producerEventTime(pendingEvent) > producerEventTime(storedEvent)) {
+      events = upsertProducerEventSlot(events, pendingEvent, pendingEvent.slot);
+      pendingEvents.push(pendingEvent);
+      return;
+    }
+
+    conflictCount += 1;
+  });
+
+  return {
+    events,
+    pendingEvents,
+    conflictCount
+  };
+}
+
+function producerStorageWarning(baseWarning = '', conflictCount = 0) {
+  const warnings = [baseWarning];
+
+  if (conflictCount) {
+    warnings.push(
+      `${conflictCount} unsaved slot ${conflictCount === 1 ? 'change was' : 'changes were'} replaced by a newer saved revision from another tab.`
+    );
+  }
+
+  if (state.pendingProducerEvents.length) {
+    warnings.push(
+      `${state.pendingProducerEvents.length} slot ${state.pendingProducerEvents.length === 1 ? 'change is' : 'changes are'} available only on this page until browser storage recovers.`
+    );
+  }
+
+  return warnings.filter(Boolean).join(' ');
+}
+
+function migrationPersistenceWarning(latest, persisted) {
+  return [
+    latest.warning,
+    latest.needsMigration && !persisted
+      ? 'Legacy producer events could not be migrated in browser storage.'
+      : ''
+  ].filter(Boolean).join(' ');
+}
+
+function selectedProducerEvent(history = state.producerHistory) {
+  if (!state.selectedProducerSlot) {
+    return null;
+  }
+
+  return producerSlotsFor(
+    history,
+    state.brokers,
+    els.producerTopic.value.trim()
+  ).find(({ slot }) => slot === state.selectedProducerSlot)?.event || null;
+}
+
+async function withProducerHistoryLock(action) {
+  const locks = globalThis.navigator?.locks;
+  if (!locks?.request) {
+    return action();
+  }
+
+  let actionStarted = false;
+  try {
+    return await locks.request(
+      PRODUCER_HISTORY_LOCK,
+      { mode: 'exclusive' },
+      () => {
+        actionStarted = true;
+        return action();
+      }
+    );
+  } catch (error) {
+    if (actionStarted) {
+      throw error;
+    }
+
+    return action();
+  }
+}
+
+function restoreProducerEvent(slot) {
+  const savedEvent = producerSlotsForTopic()
+    .find((entry) => entry.slot === slot)?.event;
+  if (!savedEvent) {
+    logActivity(`Producer event slot ${slot} is empty or no longer available.`, 'bad');
+    renderProducerHistory();
+    return;
+  }
+
+  syncTopicInputs(savedEvent.topic);
+  state.selectedProducerSlot = slot;
+  state.producerSlotNotice = '';
+  els.messageKey.value = savedEvent.key;
+  els.partition.value = savedEvent.partition;
+  els.acks.value = String(savedEvent.acks);
+  els.messageValue.value = savedEvent.valueFormat === 'json'
+    ? prettyValue(savedEvent.value)
+    : savedEvent.value;
+
+  const format = document.querySelector(`input[name="valueFormat"][value="${savedEvent.valueFormat}"]`);
+  if (format) {
+    format.checked = true;
+  }
+
+  replaceHeaderRows(savedEvent.headers);
+  renderProducerHistory();
+  setResult(`Loaded slot ${slot} from ${formatDateTime(savedEvent.producedAt)}.`);
+  logActivity(`Loaded producer slot ${slot} for ${savedEvent.topic}.`, 'good');
+}
+
+async function saveProducerEvent(
+  event,
+  selectedSlot = null,
+  selectedEventId = null
+) {
+  return withProducerHistoryLock(() => {
+    const latest = readProducerHistoryState();
+    const showingEventScope = state.brokers === event.brokers
+      && els.producerTopic.value.trim() === event.topic;
+    const reconciliation = latest.safeToWrite
+      ? reconcilePendingProducerEvents(latest.events)
+      : {
+          events: state.producerHistory,
+          pendingEvents: state.pendingProducerEvents,
+          conflictCount: 0
+        };
+    state.pendingProducerEvents = reconciliation.pendingEvents;
+
+    const baseHistory = reconciliation.events;
+
+    if (selectedSlot) {
+      const currentSelectedEvent = producerSlotsFor(
+        baseHistory,
+        event.brokers,
+        event.topic
+      ).find(({ slot }) => slot === selectedSlot)?.event;
+
+      if (!currentSelectedEvent || currentSelectedEvent.id !== selectedEventId) {
+        let persistedReconciliation = false;
+        if (
+          latest.safeToWrite
+          && (state.pendingProducerEvents.length || latest.needsMigration)
+        ) {
+          persistedReconciliation = storeProducerHistory(baseHistory);
+          if (persistedReconciliation) {
+            state.pendingProducerEvents = [];
+          }
+        }
+
+        state.producerHistory = baseHistory;
+        state.producerStorageNotice = producerStorageWarning(
+          migrationPersistenceWarning(latest, persistedReconciliation),
+          reconciliation.conflictCount
+        );
+        if (showingEventScope) {
+          state.selectedProducerSlot = null;
+          state.producerSlotNotice = `Event published, but slot ${selectedSlot} changed in another tab and was not overwritten. Load the slot again before updating it.`;
+        }
+        renderProducerHistory();
+        logActivity(`Event published, but changed slot ${selectedSlot} was not overwritten.`, 'warn');
+        return false;
+      }
+    }
+
+    const slot = selectedSlot
+      || nextAvailableProducerSlot(baseHistory, event.brokers, event.topic);
+
+    if (!slot) {
+      let persistedReconciliation = false;
+      if (
+        latest.safeToWrite
+        && (state.pendingProducerEvents.length || latest.needsMigration)
+      ) {
+        persistedReconciliation = storeProducerHistory(baseHistory);
+        if (persistedReconciliation) {
+          state.pendingProducerEvents = [];
+        }
+      }
+
+      state.producerHistory = baseHistory;
+      state.producerStorageNotice = producerStorageWarning(
+        migrationPersistenceWarning(latest, persistedReconciliation),
+        reconciliation.conflictCount
+      );
+      if (showingEventScope) {
+        state.producerSlotNotice = 'Event published. Slots A, B, and C are full, so saved details were not changed. Select a slot to update it.';
+      }
+      renderProducerHistory();
+
+      if (latest.safeToWrite && state.pendingProducerEvents.length) {
+        logActivity('Event produced, but pending producer slot changes still could not be persisted.', 'warn');
+      }
+
+      return null;
+    }
+
+    const savedEvent = normalizeProducerEvent({
+      ...event,
+      slot
+    });
+    const nextHistory = upsertProducerEventSlot(baseHistory, savedEvent, slot);
+
+    if (!latest.safeToWrite) {
+      state.producerHistory = nextHistory;
+      state.pendingProducerEvents = upsertProducerEventSlot(
+        state.pendingProducerEvents,
+        savedEvent,
+        slot
+      );
+      state.producerStorageNotice = producerStorageWarning(
+        latest.warning,
+        reconciliation.conflictCount
+      );
+      if (showingEventScope) {
+        state.producerSlotNotice = '';
+      }
+      renderProducerHistory();
+      logActivity(`Event produced, but slot ${slot} could not be reconciled with browser storage.`, 'warn');
+      return slot;
+    }
+
+    const persisted = storeProducerHistory(nextHistory);
+    state.producerHistory = nextHistory;
+    state.pendingProducerEvents = persisted
+      ? []
+      : upsertProducerEventSlot(state.pendingProducerEvents, savedEvent, slot);
+    state.producerStorageNotice = producerStorageWarning(
+      persisted ? latest.warning : 'Browser storage is unavailable.',
+      reconciliation.conflictCount
+    );
+    if (showingEventScope) {
+      state.producerSlotNotice = '';
+    }
+    renderProducerHistory();
+
+    if (!persisted) {
+      logActivity(`Event produced, but slot ${slot} could not be persisted in browser storage.`, 'warn');
+    }
+
+    return slot;
+  });
+}
+
+async function clearSelectedProducerHistory() {
+  const topic = els.producerTopic.value.trim();
+  const brokers = state.brokers;
+  const populatedSlots = producerSlotsForTopic(topic).filter(({ event }) => event);
+  if (!populatedSlots.length) {
+    return;
+  }
+
+  if (!window.confirm(`Clear all saved producer slots for "${topic}"?`)) {
+    return;
+  }
+
+  await withProducerHistoryLock(() => {
+    const latest = readProducerHistoryState();
+    if (!latest.safeToWrite) {
+      state.producerStorageNotice = producerStorageWarning(latest.warning);
+      renderProducerHistory();
+      logActivity(`Could not reconcile saved producer slots before clearing ${topic}.`, 'bad');
+      return;
+    }
+
+    const reconciliation = reconcilePendingProducerEvents(latest.events);
+    state.pendingProducerEvents = reconciliation.pendingEvents;
+    const nextHistory = clearProducerEventsFor(reconciliation.events, brokers, topic);
+    const persisted = storeProducerHistory(nextHistory);
+
+    if (!persisted) {
+      state.producerHistory = reconciliation.events;
+      state.producerStorageNotice = producerStorageWarning(
+        'Browser storage is unavailable, so the producer slots could not be cleared.',
+        reconciliation.conflictCount
+      );
+      renderProducerHistory();
+      logActivity(`Could not clear saved producer slots for ${topic}.`, 'bad');
+      return;
+    }
+
+    state.producerHistory = nextHistory;
+    state.pendingProducerEvents = [];
+    if (state.brokers === brokers && els.producerTopic.value.trim() === topic) {
+      state.selectedProducerSlot = null;
+      state.producerSlotNotice = '';
+    }
+    state.producerStorageNotice = producerStorageWarning(
+      latest.warning,
+      reconciliation.conflictCount
+    );
+    renderProducerHistory();
+    logActivity(`Cleared producer slots A, B, and C for ${topic}.`, 'warn');
+  });
+}
+
+async function syncProducerHistoryFromStorage(event) {
+  try {
+    if (event.storageArea && event.storageArea !== window.localStorage) {
+      return;
+    }
+  } catch {
+    return;
+  }
+
+  if (!isProducerHistoryStorageKey(event.key)) {
+    return;
+  }
+
+  await withProducerHistoryLock(() => {
+    const selectedSlot = state.selectedProducerSlot;
+    const previouslySelectedEvent = selectedProducerEvent();
+    const latest = readProducerHistoryState();
+    if (latest.safeToWrite) {
+      const reconciliation = reconcilePendingProducerEvents(latest.events);
+      state.pendingProducerEvents = reconciliation.pendingEvents;
+
+      let persistedReconciliation = false;
+      if (state.pendingProducerEvents.length || latest.needsMigration) {
+        persistedReconciliation = storeProducerHistory(reconciliation.events);
+        if (persistedReconciliation) {
+          state.pendingProducerEvents = [];
+        }
+      }
+
+      state.producerHistory = reconciliation.events;
+      state.producerStorageNotice = producerStorageWarning(
+        migrationPersistenceWarning(latest, persistedReconciliation),
+        reconciliation.conflictCount
+      );
+      state.producerSlotNotice = '';
+
+      const nextSelectedEvent = selectedProducerEvent(reconciliation.events);
+      if (
+        selectedSlot
+        && (
+          !previouslySelectedEvent
+          || !nextSelectedEvent
+          || previouslySelectedEvent.id !== nextSelectedEvent.id
+        )
+      ) {
+        state.selectedProducerSlot = null;
+        state.producerSlotNotice = `Saved slot ${selectedSlot} changed in another tab. Its selection was cleared; your producer form was left unchanged.`;
+        logActivity(`Producer slot ${selectedSlot} changed in another tab; selection cleared.`, 'warn');
+      }
+    } else {
+      state.producerStorageNotice = producerStorageWarning(latest.warning);
+    }
+    renderProducerHistory();
+  });
+}
+
+function startNewProducerEvent() {
+  const previousSlot = state.selectedProducerSlot;
+  state.selectedProducerSlot = null;
+  state.producerSlotNotice = '';
+  renderProducerHistory();
+
+  if (previousSlot) {
+    setResult(`Slot ${previousSlot} deselected. The next successful publish will use the first empty slot, if available.`);
+    logActivity(`Deselected producer slot ${previousSlot}.`, 'good');
+  }
+}
+
 function syncTopicInputs(topic) {
+  if (state.selectedTopic !== topic) {
+    state.selectedProducerSlot = null;
+    state.producerSlotNotice = '';
+  }
+
   state.selectedTopic = topic;
   if ([...els.producerTopic.options].some((option) => option.value === topic)) {
     els.producerTopic.value = topic;
@@ -155,6 +704,8 @@ function syncTopicInputs(topic) {
   document.querySelectorAll('.topic-row').forEach((row) => {
     row.classList.toggle('active', row.dataset.topic === topic);
   });
+
+  renderProducerHistory();
 }
 
 function renderTopicOptions() {
@@ -172,7 +723,10 @@ function renderTopics() {
   if (!state.topics.length) {
     els.topicList.innerHTML = '<div class="empty-state">No topics</div>';
     state.selectedTopic = '';
+    state.selectedProducerSlot = null;
+    state.producerSlotNotice = '';
     els.deleteTopic.disabled = true;
+    renderProducerHistory();
     return;
   }
 
@@ -191,14 +745,13 @@ function renderTopics() {
 async function refreshTopics() {
   const payload = await api(`/api/topics?${brokerQuery()}`);
   state.topics = payload.topics;
-
-  if (!state.topics.some((topic) => topic.name === state.selectedTopic) && state.topics[0]) {
-    state.selectedTopic = state.topics[0].name;
-  }
-
   renderTopics();
-  if (state.selectedTopic) {
-    syncTopicInputs(state.selectedTopic);
+
+  if (state.topics.length) {
+    const topic = state.topics.some((item) => item.name === state.selectedTopic)
+      ? state.selectedTopic
+      : state.topics[0].name;
+    syncTopicInputs(topic);
   }
 
   logActivity(`Loaded ${state.topics.length} topics from ${state.brokers}.`, 'good');
@@ -206,7 +759,13 @@ async function refreshTopics() {
 
 async function connect(event) {
   event?.preventDefault();
-  state.brokers = els.brokers.value.trim() || 'localhost:9092';
+  const brokers = els.brokers.value.trim() || 'localhost:9092';
+  if (state.brokers !== brokers) {
+    state.selectedProducerSlot = null;
+    state.producerSlotNotice = '';
+  }
+  state.brokers = brokers;
+  renderProducerHistory();
   setBadge('Connecting', 'warn');
 
   try {
@@ -272,7 +831,12 @@ async function deleteSelectedTopic() {
 
     clearMessages();
     state.selectedTopic = '';
+    state.selectedProducerSlot = null;
+    state.producerSlotNotice = '';
+    els.producerTopic.value = '';
+    els.consumerTopic.value = '';
     els.topicOffsets.textContent = '';
+    renderProducerHistory();
     logActivity(`Deleted topic ${topic}.`, 'warn');
     await refreshTopics();
   } catch (error) {
@@ -286,22 +850,57 @@ async function produce(event) {
   try {
     const topic = els.producerTopic.value.trim();
     const value = currentMessageValue();
+    const selectedEntry = state.selectedProducerSlot
+      ? producerSlotsForTopic(topic)
+        .find(({ slot, event }) => slot === state.selectedProducerSlot && event)
+      : null;
+    const selectedSlot = selectedEntry?.slot || null;
+    const selectedEventId = selectedEntry?.event.id || null;
+    if (!selectedSlot) {
+      state.selectedProducerSlot = null;
+    }
+
+    const producerEvent = {
+      producedAt: new Date().toISOString(),
+      brokers: state.brokers,
+      topic,
+      key: els.messageKey.value,
+      partition: els.partition.value,
+      headers: collectHeaders(),
+      acks: Number(els.acks.value),
+      value,
+      valueFormat: selectedFormat()
+    };
     const payload = await api('/api/produce', {
       method: 'POST',
       body: JSON.stringify({
-        brokers: state.brokers,
-        topic,
-        key: els.messageKey.value,
-        partition: els.partition.value,
-        headers: collectHeaders(),
-        acks: Number(els.acks.value),
-        value
+        brokers: producerEvent.brokers,
+        topic: producerEvent.topic,
+        key: producerEvent.key,
+        partition: producerEvent.partition,
+        headers: producerEvent.headers,
+        acks: producerEvent.acks,
+        value: producerEvent.value
       })
     });
 
-    syncTopicInputs(topic);
+    const slot = await saveProducerEvent({
+      ...producerEvent,
+      result: payload.result
+    }, selectedSlot, selectedEventId);
+
+    if (slot) {
+      logActivity(
+        selectedSlot
+          ? `Produced message and updated slot ${slot} for ${topic}.`
+          : `Produced message and saved it in slot ${slot} for ${topic}.`,
+        'good'
+      );
+    } else if (slot === null) {
+      logActivity(`Produced message to ${topic} without changing saved producer slots.`, 'good');
+    }
+
     setResult(payload);
-    logActivity(`Produced message to ${topic}.`, 'good');
   } catch (error) {
     setResult(error.message);
     logActivity(error.message, 'bad');
@@ -510,11 +1109,28 @@ function clearMessages() {
 }
 
 function bindEvents() {
+  window.addEventListener('storage', (event) => {
+    syncProducerHistoryFromStorage(event).catch((error) => {
+      logActivity(`Could not synchronize producer slots: ${error.message}`, 'warn');
+    });
+  });
   els.connectionForm.addEventListener('submit', connect);
   els.createTopicForm.addEventListener('submit', createTopic);
   els.deleteTopic.addEventListener('click', deleteSelectedTopic);
   els.producerForm.addEventListener('submit', produce);
   els.producerTopic.addEventListener('change', () => syncTopicInputs(els.producerTopic.value));
+  els.newProducerEvent.addEventListener('click', startNewProducerEvent);
+  els.clearProducerHistory.addEventListener('click', () => {
+    clearSelectedProducerHistory().catch((error) => {
+      logActivity(error.message, 'bad');
+    });
+  });
+  els.producerHistory.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-load-producer-slot]');
+    if (button) {
+      restoreProducerEvent(button.dataset.loadProducerSlot);
+    }
+  });
   els.consumerTopic.addEventListener('change', () => syncTopicInputs(els.consumerTopic.value));
   els.refreshTopics.addEventListener('click', () => refreshTopics().catch((error) => logActivity(error.message, 'bad')));
   els.startConsumer.addEventListener('click', startConsumer);
@@ -557,7 +1173,16 @@ function boot() {
   addHeaderRow('content-type', 'application/json');
   renderTopics();
   renderMessages();
+  renderProducerHistory();
   bindEvents();
+  if (initialProducerHistory.needsMigration) {
+    syncProducerHistoryFromStorage({
+      key: null,
+      storageArea: null
+    }).catch((error) => {
+      logActivity(`Could not migrate legacy producer events: ${error.message}`, 'warn');
+    });
+  }
   logActivity('App ready.');
 }
 

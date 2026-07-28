@@ -117,6 +117,21 @@
                 <button class="primary produce-button" type="submit">Produce</button>
                 <div id="produceResult" class="result-box" aria-live="polite"></div>
               </section>
+
+              <section class="panel producer-history-panel" aria-labelledby="producerHistoryHeading">
+                <div class="panel-header producer-history-panel-header">
+                  <div>
+                    <h2 id="producerHistoryHeading">Saved Event Slots</h2>
+                    <p>The first three successful publishes fill A, B, and C. Select a populated slot to update only that event.</p>
+                  </div>
+                  <div class="panel-actions producer-slot-actions">
+                    <button id="newProducerEvent" class="ghost" type="button" disabled>New / untracked</button>
+                    <button id="clearProducerHistory" class="danger-ghost" type="button" disabled>Clear slots</button>
+                  </div>
+                </div>
+                <p id="producerHistoryStatus" class="producer-history-status" role="status" hidden></p>
+                <div id="producerHistory" class="producer-history" aria-live="polite"></div>
+              </section>
             </form>
           </section>
 

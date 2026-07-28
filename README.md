@@ -41,6 +41,8 @@ docker compose down
 - Topic list and topic creation
 - JSON or string event production
 - Optional key, partition, headers, and acks
+- Three browser-persisted producer event slots (A, B, and C) per broker and topic
+- Slot-specific updates and one-click restoration of body, headers, topic, key, partition, format, and acks
 - Live consumer stream with group ID and "from beginning"
 - Message detail view and local activity log
 

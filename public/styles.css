@@ -489,6 +489,192 @@ h2 {
   white-space: pre-wrap;
 }
 
+.producer-history-panel {
+  grid-column: 1 / -1;
+  min-width: 0;
+  padding: 16px;
+}
+
+.producer-history-panel-header {
+  align-items: flex-start;
+}
+
+.producer-history-panel-header p {
+  margin: 5px 0 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.producer-slot-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.producer-history-status {
+  margin: 0 0 12px;
+  border: 1px solid #dfb65e;
+  border-radius: 7px;
+  background: #fff5dc;
+  color: #794e00;
+  padding: 9px 11px;
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.producer-history {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.producer-history > .empty-state {
+  grid-column: 1 / -1;
+}
+
+.producer-history-card {
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  gap: 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-soft);
+  padding: 12px;
+}
+
+.producer-history-card.selected {
+  border-color: var(--green);
+  background: #eef7f1;
+  box-shadow: 0 0 0 2px rgba(23, 104, 77, 0.12);
+}
+
+.producer-history-card.empty-slot {
+  min-height: 160px;
+  align-content: start;
+  border-style: dashed;
+  background: #fff;
+}
+
+.producer-history-card-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.producer-history-card-header time {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.producer-slot-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 23px;
+  border-radius: 999px;
+  padding: 0 8px;
+  font-size: 0.68rem;
+  font-weight: 900;
+  white-space: nowrap;
+}
+
+.producer-slot-badge.selected {
+  background: #dcede4;
+  color: var(--green-dark);
+}
+
+.producer-slot-badge.next {
+  background: #e4edf3;
+  color: var(--blue);
+}
+
+.producer-slot-badge.empty {
+  background: #e9e7dc;
+  color: var(--muted);
+}
+
+.producer-slot-empty-copy {
+  margin: 20px 0 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.producer-history-summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+  margin: 0;
+}
+
+.producer-history-summary div {
+  min-width: 0;
+}
+
+.producer-history-summary dt {
+  color: var(--muted);
+  font-size: 0.68rem;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.producer-history-summary dd {
+  margin: 3px 0 0;
+  overflow: hidden;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 0.78rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.producer-history-preview {
+  min-height: 38px;
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.producer-history-details {
+  min-width: 0;
+  border-top: 1px solid var(--line);
+  padding-top: 9px;
+}
+
+.producer-history-details summary {
+  color: var(--green-dark);
+  cursor: pointer;
+  font-size: 0.78rem;
+  font-weight: 800;
+}
+
+.producer-history-details pre {
+  max-height: 280px;
+  margin: 9px 0 0;
+  overflow: auto;
+  border-radius: 7px;
+  background: #1f251f;
+  color: #edf4eb;
+  padding: 10px;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 0.74rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .consumer-controls {
   margin-bottom: 16px;
 }
@@ -694,6 +880,10 @@ h2 {
   .consumer-grid {
     min-height: 0;
   }
+
+  .producer-history {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 720px) {
@@ -724,6 +914,15 @@ h2 {
 
   .filter {
     width: 100%;
+  }
+
+  .producer-history {
+    grid-template-columns: 1fr;
+  }
+
+  .producer-history-panel-header {
+    align-items: stretch;
+    flex-direction: column;
   }
 
   #messageValue,
