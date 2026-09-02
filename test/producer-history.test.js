@@ -15,6 +15,7 @@ import {
 
 const BROKERS_A = 'broker-a:9092,broker-b:9092';
 const BROKERS_B = 'broker-c:9092';
+const MQTT_BROKER = 'mqtt://broker-a:1883';
 const V2_STORAGE_KEY = 'kafka-local-console.producer-events.v2';
 const V1_STORAGE_KEY = 'kafka-local-console.producer-history.v1';
 
@@ -44,6 +45,30 @@ function completeEvent(index, overrides = {}) {
     }],
     ...overrides
   };
+}
+
+function completeMqttEvent(index, overrides = {}) {
+  return completeEvent(index, {
+    messagingSystem: 'mqtt',
+    brokers: MQTT_BROKER,
+    topic: 'devices/temperature',
+    key: '',
+    partition: '',
+    headers: {
+      'content-type': 'application/json',
+      source: `sensor-${index}`
+    },
+    acks: -1,
+    qos: index % 3,
+    retain: index % 2 === 1,
+    result: {
+      topic: 'devices/temperature',
+      qos: index % 3,
+      retain: index % 2 === 1,
+      packetId: index
+    },
+    ...overrides
+  });
 }
 
 function memoryStorage(initial = {}) {
@@ -107,6 +132,7 @@ test('normalizes a complete producer event and its slot', () => {
     slot: 'A',
     id: 'fixed-id',
     producedAt: '2026-07-23T10:30:00.000Z',
+    messagingSystem: 'kafka',
     brokers: BROKERS_A,
     topic: 'orders',
     key: '101',
@@ -118,6 +144,8 @@ test('normalizes a complete producer event and its slot', () => {
     acks: 1,
     value: '{"eventId":"evt-101"}',
     valueFormat: 'json',
+    qos: null,
+    retain: false,
     result
   });
   assert.notStrictEqual(event.result, result);
@@ -129,6 +157,67 @@ test('normalizes a complete producer event and its slot', () => {
   assert.throws(
     () => normalizeProducerEvent({ slot: 'A', topic: '  ' }),
     /topic is required/i
+  );
+});
+
+test('normalizes complete MQTT details and accepts the system and broker aliases', () => {
+  const result = {
+    topic: 'devices/temperature',
+    qos: 2,
+    retain: true,
+    packetId: 42
+  };
+  const event = normalizeProducerEvent({
+    slot: 'b',
+    id: 'mqtt-event',
+    producedAt: '2026-07-23T10:31:00.000Z',
+    system: 'MQTT',
+    broker: ` ${MQTT_BROKER} `,
+    topic: ' devices/temperature ',
+    headers: {
+      ' content-type ': 'application/json',
+      source: 'sensor-42'
+    },
+    value: '{"temperature":21.5}',
+    valueFormat: 'json',
+    qos: '2',
+    retain: true,
+    result
+  });
+
+  assert.deepEqual(event, {
+    slot: 'B',
+    id: 'mqtt-event',
+    producedAt: '2026-07-23T10:31:00.000Z',
+    messagingSystem: 'mqtt',
+    brokers: MQTT_BROKER,
+    topic: 'devices/temperature',
+    key: '',
+    partition: '',
+    headers: {
+      'content-type': 'application/json',
+      source: 'sensor-42'
+    },
+    acks: -1,
+    value: '{"temperature":21.5}',
+    valueFormat: 'json',
+    qos: 2,
+    retain: true,
+    result
+  });
+  assert.notStrictEqual(event.result, result);
+
+  assert.throws(
+    () => normalizeProducerEvent({ ...completeMqttEvent(1), messagingSystem: 'amqp', slot: 'A' }),
+    /messaging system must be Kafka or MQTT/i
+  );
+  assert.throws(
+    () => normalizeProducerEvent({ ...completeMqttEvent(1), qos: 3, slot: 'A' }),
+    /QoS must be 0, 1, or 2/i
+  );
+  assert.throws(
+    () => normalizeProducerEvent({ ...completeMqttEvent(1), retain: 'false', slot: 'A' }),
+    /retain flag must be a boolean/i
   );
 });
 
@@ -281,6 +370,75 @@ test('isolates slots by normalized broker set and topic', () => {
   assert.equal(nextAvailableProducerSlot(history, BROKERS_A, 'payments'), 'B');
 });
 
+test('isolates Kafka and MQTT slots sharing the same broker and topic identity', () => {
+  const sharedBroker = 'shared-broker:1883';
+  const sharedTopic = 'shared-events';
+  let history = [];
+
+  history = upsertProducerEventSlot(history, completeEvent(1, {
+    brokers: sharedBroker,
+    topic: sharedTopic
+  }), 'A');
+  history = upsertProducerEventSlot(history, completeMqttEvent(2, {
+    brokers: sharedBroker,
+    topic: sharedTopic
+  }), 'A');
+  history = upsertProducerEventSlot(history, completeMqttEvent(3, {
+    brokers: sharedBroker,
+    topic: sharedTopic
+  }), 'B');
+
+  assert.equal(history.length, 3);
+  assert.deepEqual(
+    producerSlotsFor(history, sharedBroker, sharedTopic)
+      .map(({ event }) => event?.id || null),
+    ['event-1', null, null]
+  );
+  assert.deepEqual(
+    producerSlotsFor(history, sharedBroker, sharedTopic, 'MQTT')
+      .map(({ event }) => event?.id || null),
+    ['event-2', 'event-3', null]
+  );
+  assert.equal(
+    nextAvailableProducerSlot(history, sharedBroker, sharedTopic, 'mqtt'),
+    'C'
+  );
+
+  const updated = upsertProducerEventSlot(history, completeMqttEvent(4, {
+    brokers: sharedBroker,
+    topic: sharedTopic,
+    qos: 2,
+    retain: true
+  }), 'A');
+
+  assert.deepEqual(
+    producerSlotsFor(updated, sharedBroker, sharedTopic)
+      .map(({ event }) => event?.id || null),
+    ['event-1', null, null]
+  );
+  assert.deepEqual(
+    producerSlotsFor(updated, sharedBroker, sharedTopic, 'mqtt')
+      .map(({ event }) => event?.id || null),
+    ['event-4', 'event-3', null]
+  );
+
+  const clearedKafka = clearProducerEventsFor(
+    updated,
+    sharedBroker,
+    sharedTopic
+  );
+  assert.deepEqual(
+    producerSlotsFor(clearedKafka, sharedBroker, sharedTopic)
+      .map(({ event }) => event),
+    [null, null, null]
+  );
+  assert.deepEqual(
+    producerSlotsFor(clearedKafka, sharedBroker, sharedTopic, 'mqtt')
+      .map(({ event }) => event?.id || null),
+    ['event-4', 'event-3', null]
+  );
+});
+
 test('takes deep snapshots without mutating or sharing input state', () => {
   const source = completeEvent(1);
   const history = upsertProducerEventSlot([], source, 'A');
@@ -370,6 +528,73 @@ test('stores and loads v2 slot history', () => {
       .map(({ event }) => event?.id || null),
     ['event-2', null, null]
   );
+});
+
+test('stores and reloads complete MQTT slot details in the existing v2 payload', () => {
+  const storage = memoryStorage();
+  let history = [];
+  history = upsertProducerEventSlot(history, completeMqttEvent(1), 'A');
+  history = upsertProducerEventSlot(history, completeMqttEvent(2), 'B');
+
+  assert.equal(storeProducerHistory(history, storage), true);
+
+  const payload = JSON.parse(storage.values.get(V2_STORAGE_KEY));
+  assert.equal(payload.version, 2);
+  assert.deepEqual(
+    payload.events.map(({ slot, messagingSystem, qos, retain }) => ({
+      slot,
+      messagingSystem,
+      qos,
+      retain
+    })),
+    [
+      { slot: 'A', messagingSystem: 'mqtt', qos: 1, retain: true },
+      { slot: 'B', messagingSystem: 'mqtt', qos: 2, retain: false }
+    ]
+  );
+
+  const loaded = loadProducerHistory(storage);
+  assert.deepEqual(loaded, payload.events);
+  assert.deepEqual(
+    producerSlotsFor(loaded, MQTT_BROKER, 'devices/temperature', 'mqtt')
+      .map(({ event }) => event?.result || null),
+    [completeMqttEvent(1).result, completeMqttEvent(2).result, null]
+  );
+  assert.deepEqual(
+    producerSlotsFor(loaded, MQTT_BROKER, 'devices/temperature')
+      .map(({ event }) => event),
+    [null, null, null]
+  );
+});
+
+test('loads pre-enhancement v2 records as canonical Kafka slots without rewriting storage', () => {
+  const oldV2Event = normalizeProducerEvent({
+    ...completeEvent(1),
+    slot: 'A'
+  });
+  delete oldV2Event.messagingSystem;
+  delete oldV2Event.qos;
+  delete oldV2Event.retain;
+  const rawPayload = JSON.stringify({
+    version: 2,
+    events: [oldV2Event]
+  });
+  const storage = memoryStorage({
+    [V2_STORAGE_KEY]: rawPayload
+  });
+
+  const state = loadProducerHistoryState(storage);
+
+  assert.equal(state.safeToWrite, true);
+  assert.equal(state.warning, '');
+  assert.deepEqual(state.events, [{
+    slot: 'A',
+    ...completeEvent(1),
+    messagingSystem: 'kafka',
+    qos: null,
+    retain: false
+  }]);
+  assert.equal(storage.values.get(V2_STORAGE_KEY), rawPayload);
 });
 
 test('migrates legacy v1 history oldest-first into A, B, and C', () => {
@@ -653,6 +878,33 @@ test('rejects field-level v2 corruption and unsupported storage versions', () =>
 
   assert.deepEqual(futureVersionState.events, []);
   assert.equal(futureVersionState.safeToWrite, false);
+});
+
+test('rejects malformed messaging-system, QoS, and retain fields in v2 storage', () => {
+  const mqttEvent = normalizeProducerEvent({
+    ...completeMqttEvent(1),
+    slot: 'A'
+  });
+  const malformedEvents = [
+    { ...mqttEvent, messagingSystem: 'amqp' },
+    { ...mqttEvent, messagingSystem: 'MQTT' },
+    { ...mqttEvent, qos: 3 },
+    { ...mqttEvent, qos: '1' },
+    { ...mqttEvent, retain: 'true' }
+  ];
+
+  malformedEvents.forEach((event) => {
+    const state = loadProducerHistoryState(memoryStorage({
+      [V2_STORAGE_KEY]: JSON.stringify({
+        version: 2,
+        events: [event]
+      })
+    }));
+
+    assert.deepEqual(state.events, []);
+    assert.equal(state.safeToWrite, false);
+    assert.match(state.warning, /invalid.*no recoverable legacy history/i);
+  });
 });
 
 test('can load legacy slots without writing until a locked caller persists them', () => {

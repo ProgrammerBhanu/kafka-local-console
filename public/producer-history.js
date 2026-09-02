@@ -3,6 +3,8 @@ export const PRODUCER_EVENT_SLOTS = Object.freeze(['A', 'B', 'C']);
 const STORAGE_KEY = 'kafka-local-console.producer-events.v2';
 const LEGACY_STORAGE_KEY = 'kafka-local-console.producer-history.v1';
 const STORAGE_VERSION = 2;
+const DEFAULT_MESSAGING_SYSTEM = 'kafka';
+const MESSAGING_SYSTEMS = Object.freeze(['kafka', 'mqtt']);
 
 export function isProducerHistoryStorageKey(key) {
   return key == null || key === STORAGE_KEY || key === LEGACY_STORAGE_KEY;
@@ -59,6 +61,41 @@ function normalizeHeaders(headers) {
   );
 }
 
+function normalizeMessagingSystem(value) {
+  const normalized = String(value ?? DEFAULT_MESSAGING_SYSTEM)
+    .trim()
+    .toLowerCase();
+  if (!MESSAGING_SYSTEMS.includes(normalized)) {
+    throw new TypeError('Producer event messaging system must be Kafka or MQTT.');
+  }
+
+  return normalized;
+}
+
+function normalizeMqttQos(value, messagingSystem) {
+  if (messagingSystem !== 'mqtt') {
+    return null;
+  }
+
+  const qos = value == null || value === '' ? 0 : Number(value);
+  if (!Number.isInteger(qos) || qos < 0 || qos > 2) {
+    throw new TypeError('MQTT producer event QoS must be 0, 1, or 2.');
+  }
+
+  return qos;
+}
+
+function normalizeMqttRetain(value, messagingSystem) {
+  if (messagingSystem !== 'mqtt' || value == null) {
+    return false;
+  }
+  if (typeof value !== 'boolean') {
+    throw new TypeError('MQTT producer event retain flag must be a boolean.');
+  }
+
+  return value;
+}
+
 function normalizeSlot(slot) {
   const normalized = String(slot || '').toUpperCase();
   if (!PRODUCER_EVENT_SLOTS.includes(normalized)) {
@@ -78,13 +115,17 @@ function normalizeEventFields(event) {
     throw new TypeError('Producer event topic is required.');
   }
 
+  const messagingSystem = normalizeMessagingSystem(
+    event.messagingSystem ?? event.system
+  );
   const acks = Number(event.acks ?? -1);
   const result = cloneJson(event.result);
 
   return {
     id: String(event.id || eventId()),
     producedAt: String(event.producedAt || new Date().toISOString()),
-    brokers: normalizeBrokers(event.brokers),
+    messagingSystem,
+    brokers: normalizeBrokers(event.brokers ?? event.broker),
     topic,
     key: event.key == null ? '' : String(event.key),
     partition: event.partition == null ? '' : String(event.partition),
@@ -92,6 +133,8 @@ function normalizeEventFields(event) {
     acks: Number.isFinite(acks) ? acks : -1,
     value: event.value == null ? '' : String(event.value),
     valueFormat: event.valueFormat === 'string' ? 'string' : 'json',
+    qos: normalizeMqttQos(event.qos, messagingSystem),
+    retain: normalizeMqttRetain(event.retain, messagingSystem),
     result: result === undefined ? null : result
   };
 }
@@ -103,12 +146,19 @@ export function normalizeProducerEvent(event) {
   };
 }
 
-function eventScope(brokers, topic) {
-  return JSON.stringify([normalizeBrokers(brokers), String(topic || '').trim()]);
+function eventScope(brokers, topic, messagingSystem = DEFAULT_MESSAGING_SYSTEM) {
+  return JSON.stringify([
+    normalizeMessagingSystem(messagingSystem),
+    normalizeBrokers(brokers),
+    String(topic || '').trim()
+  ]);
 }
 
 function eventSlotKey(event) {
-  return JSON.stringify([eventScope(event.brokers, event.topic), event.slot]);
+  return JSON.stringify([
+    eventScope(event.brokers, event.topic, event.messagingSystem),
+    event.slot
+  ]);
 }
 
 function normalizedHistory(history) {
@@ -167,7 +217,11 @@ function migrateLegacyHistory(history) {
         ...normalized,
         slot: 'A'
       });
-      const scope = eventScope(normalized.brokers, normalized.topic);
+      const scope = eventScope(
+        normalized.brokers,
+        normalized.topic,
+        normalized.messagingSystem
+      );
       const entries = groups.get(scope) || [];
       entries.push({
         event: normalized,
@@ -198,10 +252,19 @@ function migrateLegacyHistory(history) {
   };
 }
 
-export function producerSlotsFor(history, brokers, topic) {
-  const scope = eventScope(brokers, topic);
+export function producerSlotsFor(
+  history,
+  brokers,
+  topic,
+  messagingSystem = DEFAULT_MESSAGING_SYSTEM
+) {
+  const scope = eventScope(brokers, topic, messagingSystem);
   const events = normalizedHistory(history)
-    .filter((event) => eventScope(event.brokers, event.topic) === scope);
+    .filter((event) => eventScope(
+      event.brokers,
+      event.topic,
+      event.messagingSystem
+    ) === scope);
 
   return PRODUCER_EVENT_SLOTS.map((slot) => ({
     slot,
@@ -209,8 +272,13 @@ export function producerSlotsFor(history, brokers, topic) {
   }));
 }
 
-export function nextAvailableProducerSlot(history, brokers, topic) {
-  return producerSlotsFor(history, brokers, topic)
+export function nextAvailableProducerSlot(
+  history,
+  brokers,
+  topic,
+  messagingSystem = DEFAULT_MESSAGING_SYSTEM
+) {
+  return producerSlotsFor(history, brokers, topic, messagingSystem)
     .find(({ event }) => !event)?.slot || null;
 }
 
@@ -230,10 +298,19 @@ export function upsertProducerEventSlot(history, event, slot) {
   return current.map((item, index) => index === targetIndex ? normalized : item);
 }
 
-export function clearProducerEventsFor(history, brokers, topic) {
-  const scope = eventScope(brokers, topic);
+export function clearProducerEventsFor(
+  history,
+  brokers,
+  topic,
+  messagingSystem = DEFAULT_MESSAGING_SYSTEM
+) {
+  const scope = eventScope(brokers, topic, messagingSystem);
   return normalizedHistory(history)
-    .filter((event) => eventScope(event.brokers, event.topic) !== scope);
+    .filter((event) => eventScope(
+      event.brokers,
+      event.topic,
+      event.messagingSystem
+    ) !== scope);
 }
 
 function parseStoredEvents(raw) {
@@ -270,6 +347,21 @@ function assertCurrentEvent(event) {
   ) {
     throw new TypeError('Stored producer slot timestamp is invalid.');
   }
+  const messagingSystem = normalizeMessagingSystem(
+    event.messagingSystem ?? event.system
+  );
+  if (
+    Object.hasOwn(event, 'messagingSystem')
+    && event.messagingSystem !== messagingSystem
+  ) {
+    throw new TypeError('Stored producer slot messaging system is invalid.');
+  }
+  if (
+    Object.hasOwn(event, 'system')
+    && normalizeMessagingSystem(event.system) !== messagingSystem
+  ) {
+    throw new TypeError('Stored producer slot messaging system aliases conflict.');
+  }
   if (
     typeof event.brokers !== 'string'
     || !event.brokers
@@ -298,6 +390,18 @@ function assertCurrentEvent(event) {
   }
   if (typeof event.value !== 'string' || !['json', 'string'].includes(event.valueFormat)) {
     throw new TypeError('Stored producer slot body or format is invalid.');
+  }
+  if (
+    Object.hasOwn(event, 'qos')
+    && event.qos !== normalizeMqttQos(event.qos, messagingSystem)
+  ) {
+    throw new TypeError('Stored MQTT producer slot QoS is invalid.');
+  }
+  if (
+    Object.hasOwn(event, 'retain')
+    && event.retain !== normalizeMqttRetain(event.retain, messagingSystem)
+  ) {
+    throw new TypeError('Stored MQTT producer slot retain flag is invalid.');
   }
   if (!Object.hasOwn(event, 'result')) {
     throw new TypeError('Stored producer slot delivery result is missing.');

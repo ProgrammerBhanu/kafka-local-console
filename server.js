@@ -3,13 +3,24 @@ import { readFile } from 'node:fs/promises';
 import { dirname, extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import kafkaJs from 'kafkajs';
+import { readKafkaTopicData } from './server/kafka-topic-data.js';
+import {
+  checkMqttConnection,
+  openMqttSubscription,
+  publishMqtt,
+  validateMqttPublishTopic
+} from './server/mqtt-support.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const publicDir = join(__dirname, 'public');
 const port = Number(process.env.PORT || 4173);
 const host = process.env.HOST || '127.0.0.1';
 const defaultBrokers = parseBrokers(process.env.KAFKA_BROKERS || 'localhost:9092');
+const defaultMqttBroker = process.env.MQTT_BROKER || 'mqtt://localhost:1883';
 const { CompressionCodecs, CompressionTypes, Kafka, logLevel } = kafkaJs;
+const MQTT_ARCHIVE_LIMIT = 1000;
+const mqttPublishedEvents = [];
+let mqttArchiveSequence = 0;
 
 await registerCompressionCodecs();
 
@@ -75,10 +86,29 @@ function detectNetworkError(error) {
   return text.match(/\b(ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ECONNRESET|EAI_AGAIN)\b/)?.[1] || '';
 }
 
+function safeMqttBroker(value) {
+  try {
+    const parsed = new URL(value || defaultMqttBroker);
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString();
+  } catch {
+    return 'configured MQTT broker';
+  }
+}
+
 function errorPayload(error, context = {}) {
   const networkCode = detectNetworkError(error);
 
   if (networkCode) {
+    if (context.system === 'mqtt' || error?.messagingSystem === 'mqtt') {
+      const broker = safeMqttBroker(context.broker || error?.broker || defaultMqttBroker);
+      return {
+        ok: false,
+        error: `MQTT broker is not reachable at ${broker} (${networkCode}). Start MQTT or update the broker URL.`
+      };
+    }
+
     const brokers = (context.brokers || error?.brokers || defaultBrokers).join(', ');
     return {
       ok: false,
@@ -92,6 +122,49 @@ function errorPayload(error, context = {}) {
     ok: false,
     error: message
   };
+}
+
+function resolveMqttBroker(params, body = {}) {
+  return String(body.broker || body.url || params.get('broker') || defaultMqttBroker).trim();
+}
+
+function positiveInteger(value, name, fallback = 1) {
+  const candidate = value === '' || value == null ? fallback : Number(value);
+  if (!Number.isInteger(candidate) || candidate < 1) {
+    throw new Error(`${name} must be a positive integer.`);
+  }
+
+  return candidate;
+}
+
+function topicDataLimit(value, fallback = 200) {
+  const candidate = Number(value);
+  if (!Number.isInteger(candidate) || candidate < 1) {
+    return fallback;
+  }
+
+  return Math.min(candidate, 1000);
+}
+
+function rememberMqttPublishedEvent(broker, value, result) {
+  mqttArchiveSequence += 1;
+  mqttPublishedEvents.push({
+    id: `mqtt-${mqttArchiveSequence}`,
+    system: 'mqtt',
+    broker: safeMqttBroker(broker),
+    topic: result.topic,
+    timestamp: Date.parse(result.publishedAt),
+    value: value == null ? '' : String(value),
+    headers: result.userProperties,
+    qos: result.qos,
+    retain: result.retain,
+    messageId: result.messageId,
+    size: result.size
+  });
+
+  if (mqttPublishedEvents.length > MQTT_ARCHIVE_LIMIT) {
+    mqttPublishedEvents.splice(0, mqttPublishedEvents.length - MQTT_ARCHIVE_LIMIT);
+  }
 }
 
 async function readJson(req) {
@@ -233,12 +306,53 @@ async function topicOffsets(req, res, params) {
   json(res, 200, result);
 }
 
+async function kafkaTopicData(req, res, params) {
+  const brokers = resolveBrokers(params);
+  const topic = assertTopic(params.get('topic'));
+  const controller = new AbortController();
+  const abortRequest = () => controller.abort();
+  const abortClosedResponse = () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  };
+  req.once('aborted', abortRequest);
+  res.once('close', abortClosedResponse);
+  let result;
+
+  try {
+    result = await readKafkaTopicData({
+      kafka: kafkaFor(brokers),
+      topic,
+      limit: params.get('limit'),
+      sort: params.get('sort'),
+      partition: params.get('partition'),
+      signal: controller.signal
+    });
+  } finally {
+    req.off('aborted', abortRequest);
+    res.off('close', abortClosedResponse);
+  }
+
+  if (controller.signal.aborted || res.destroyed) {
+    return;
+  }
+
+  json(res, 200, {
+    ok: true,
+    system: 'kafka',
+    brokers,
+    topic,
+    ...result
+  });
+}
+
 async function createTopic(req, res, params) {
   const body = await readJson(req);
   const brokers = resolveBrokers(params, body);
   const topic = assertTopic(body.topic);
-  const numPartitions = Math.max(1, Number(body.partitions || 1));
-  const replicationFactor = Math.max(1, Number(body.replicationFactor || 1));
+  const numPartitions = positiveInteger(body.partitions, 'Partitions');
+  const replicationFactor = positiveInteger(body.replicationFactor, 'Replication factor');
 
   const result = await withAdmin(brokers, async (admin) => {
     const created = await admin.createTopics({
@@ -253,7 +367,9 @@ async function createTopic(req, res, params) {
     return {
       ok: true,
       created,
-      topic
+      topic,
+      partitions: numPartitions,
+      replicationFactor
     };
   });
 
@@ -321,6 +437,170 @@ async function produce(req, res, params) {
 function sse(res, event, payload) {
   res.write(`event: ${event}\n`);
   res.write(`data: ${JSON.stringify(payload)}\n\n`);
+}
+
+async function mqttHealth(req, res, params) {
+  const broker = resolveMqttBroker(params);
+
+  try {
+    const result = await checkMqttConnection({
+      url: broker,
+      connectTimeout: 5000
+    });
+    json(res, 200, {
+      ...result,
+      system: 'mqtt',
+      broker: result.url
+    });
+  } catch (error) {
+    error.messagingSystem = 'mqtt';
+    error.broker = broker;
+    throw error;
+  }
+}
+
+async function mqttPublish(req, res, params) {
+  const body = await readJson(req);
+  const broker = resolveMqttBroker(params, body);
+
+  try {
+    const result = await publishMqtt({
+      url: broker,
+      topic: body.topic,
+      value: body.value,
+      qos: body.qos,
+      retain: body.retain,
+      headers: body.headers,
+      connectTimeout: 5000
+    });
+    rememberMqttPublishedEvent(broker, body.value, result);
+    json(res, 200, {
+      ...result,
+      system: 'mqtt',
+      broker: safeMqttBroker(broker)
+    });
+  } catch (error) {
+    error.messagingSystem = 'mqtt';
+    error.broker = broker;
+    throw error;
+  }
+}
+
+async function mqttTopicData(req, res, params) {
+  const broker = safeMqttBroker(resolveMqttBroker(params));
+  const topic = validateMqttPublishTopic(params.get('topic'));
+  const limit = topicDataLimit(params.get('limit'));
+  const messages = mqttPublishedEvents
+    .filter((event) => event.broker === broker && event.topic === topic)
+    .slice(-limit);
+  const totalMessages = mqttPublishedEvents
+    .filter((event) => event.broker === broker && event.topic === topic)
+    .length;
+
+  json(res, 200, {
+    ok: true,
+    system: 'mqtt',
+    broker,
+    topic,
+    messages,
+    totalMessages,
+    truncated: totalMessages > messages.length,
+    sessionOnly: true,
+    archiveLimit: MQTT_ARCHIVE_LIMIT
+  });
+}
+
+async function mqttConsume(req, res, params) {
+  const broker = resolveMqttBroker(params);
+  const topic = params.get('topic');
+  let subscription;
+  let closed = false;
+  let closing;
+  const close = async () => {
+    if (closing) {
+      return closing;
+    }
+
+    closed = true;
+    clearInterval(keepAlive);
+    closing = subscription?.close?.() || Promise.resolve();
+    await closing.catch(() => {});
+  };
+  const keepAlive = setInterval(() => {
+    if (!closed) {
+      res.write(': ping\n\n');
+    }
+  }, 15000);
+  keepAlive.unref();
+
+  req.on('close', () => {
+    close().catch(() => {});
+  });
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no'
+  });
+
+  try {
+    subscription = await openMqttSubscription({
+      url: broker,
+      topic,
+      qos: params.get('qos'),
+      clientId: params.get('clientId')?.trim() || undefined,
+      clean: params.get('clean') !== 'false',
+      sessionExpiryInterval: 86_400,
+      connectTimeout: 5000,
+      onReady(payload) {
+        if (!closed) {
+          sse(res, 'ready', {
+            ...payload,
+            system: 'mqtt',
+            broker: safeMqttBroker(broker)
+          });
+        }
+      },
+      onMessage(message) {
+        if (!closed) {
+          sse(res, 'message', {
+            ...message,
+            system: 'mqtt',
+            timestamp: Date.parse(message.receivedAt),
+            headers: message.userProperties,
+            partition: null,
+            offset: message.messageId == null ? '' : String(message.messageId)
+          });
+        }
+      },
+      onError(error) {
+        if (!closed) {
+          sse(res, 'error', errorPayload(error, {
+            system: 'mqtt',
+            broker
+          }));
+          res.end();
+          close().catch(() => {});
+        }
+      }
+    });
+
+    if (closed) {
+      await subscription.close();
+    }
+  } catch (error) {
+    error.messagingSystem = 'mqtt';
+    error.broker = broker;
+    if (!closed) {
+      sse(res, 'error', errorPayload(error, {
+        system: 'mqtt',
+        broker
+      }));
+      res.end();
+    }
+    await close();
+  }
 }
 
 function serializeHeaders(headers = {}) {
@@ -437,6 +717,14 @@ async function router(req, res) {
       return;
     }
 
+    if (
+      req.method === 'GET'
+      && (url.pathname === '/api/kafka/topic-data' || url.pathname === '/api/topic-data')
+    ) {
+      await kafkaTopicData(req, res, url.searchParams);
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/topics') {
       await createTopic(req, res, url.searchParams);
       return;
@@ -457,6 +745,26 @@ async function router(req, res) {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/mqtt/health') {
+      await mqttHealth(req, res, url.searchParams);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/mqtt/publish') {
+      await mqttPublish(req, res, url.searchParams);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/mqtt/consume') {
+      await mqttConsume(req, res, url.searchParams);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/mqtt/topic-data') {
+      await mqttTopicData(req, res, url.searchParams);
+      return;
+    }
+
     if (req.method === 'GET' || req.method === 'HEAD') {
       await staticFile(req, res, url.pathname);
       return;
@@ -464,13 +772,21 @@ async function router(req, res) {
 
     json(res, 405, { ok: false, error: 'Method not allowed' });
   } catch (error) {
-    json(res, 500, errorPayload(error, { brokers: defaultBrokers }));
+    if (res.destroyed || res.writableEnded) {
+      return;
+    }
+    json(res, 500, errorPayload(error, {
+      brokers: defaultBrokers,
+      system: error?.messagingSystem,
+      broker: error?.broker
+    }));
   }
 }
 
 const server = http.createServer(router);
 
 server.listen(port, host, () => {
-  console.log(`Local Kafka Console running at http://${host}:${port}`);
+  console.log(`Local Messaging Console running at http://${host}:${port}`);
   console.log(`Default Kafka brokers: ${defaultBrokers.join(', ')}`);
+  console.log(`Default MQTT broker: ${safeMqttBroker(defaultMqttBroker)}`);
 });

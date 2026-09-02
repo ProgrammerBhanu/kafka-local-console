@@ -21,3 +21,19 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
+  mqtt:
+    image: eclipse-mosquitto:2
+    container_name: kafka-local-console-mqtt
+    ports:
+      - "127.0.0.1:1883:1883"
+    configs:
+      - source: mqtt_config
+        target: /mosquitto/config/mosquitto.conf
+
+configs:
+  mqtt_config:
+    content: |
+      listener 1883
+      allow_anonymous true
+      persistence false

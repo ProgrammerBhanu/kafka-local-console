@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Kafka Local Console</title>
+    <title>Messaging Local Console</title>
     <link rel="stylesheet" href="/styles.css">
   </head>
   <body>
@@ -12,26 +12,41 @@
         <div class="brand">
           <span class="brand-mark" aria-hidden="true"></span>
           <div>
-            <strong>Kafka Local Console</strong>
+            <strong>Messaging Local Console</strong>
             <span>localhost workspace</span>
           </div>
         </div>
         <div class="topbar-actions">
+          <button id="toggleRail" class="ghost layout-toggle" type="button" aria-controls="workspaceRail" aria-expanded="true">Hide sidebar</button>
           <span id="connectionBadge" class="status-badge neutral">Disconnected</span>
         </div>
       </header>
 
-      <main class="workspace">
-        <aside class="rail">
+      <main id="workspace" class="workspace">
+        <aside id="workspaceRail" class="rail">
           <section class="panel">
             <form id="connectionForm" class="stack">
-              <label for="brokers">Broker</label>
-              <input id="brokers" name="brokers" autocomplete="off" value="localhost:9092">
-              <button class="primary" type="submit">Connect</button>
+              <fieldset class="protocol-picker">
+                <legend>Messaging system</legend>
+                <div class="segmented protocol-segmented" role="radiogroup" aria-label="Messaging system">
+                  <label>
+                    <input id="messagingSystemKafka" type="radio" name="messagingSystem" value="kafka" checked>
+                    <span>Kafka</span>
+                  </label>
+                  <label>
+                    <input id="messagingSystemMqtt" type="radio" name="messagingSystem" value="mqtt">
+                    <span>MQTT</span>
+                  </label>
+                </div>
+              </fieldset>
+              <label id="connectionEndpointLabel" for="brokers">Kafka brokers</label>
+              <input id="brokers" name="brokers" autocomplete="off" value="localhost:9092" aria-describedby="connectionEndpointHint">
+              <p id="connectionEndpointHint" class="field-hint">Enter one or more broker addresses separated by commas.</p>
+              <button id="connectButton" class="primary" type="submit">Connect</button>
             </form>
           </section>
 
-          <section class="panel topics-panel">
+          <section class="panel topics-panel" data-kafka-only>
             <div class="panel-header">
               <h2>Topics</h2>
               <div class="panel-actions">
@@ -41,20 +56,52 @@
             </div>
             <div id="topicList" class="topic-list" aria-live="polite"></div>
             <form id="createTopicForm" class="topic-create">
-              <input id="newTopic" name="newTopic" autocomplete="off" placeholder="new-topic">
+              <label for="newTopic">
+                <span>Topic name</span>
+                <input id="newTopic" name="newTopic" autocomplete="off" placeholder="orders.events">
+              </label>
               <div class="inline-fields">
-                <input id="newPartitions" name="newPartitions" type="number" min="1" value="1" aria-label="Partitions">
-                <input id="newReplication" name="newReplication" type="number" min="1" value="1" aria-label="Replication factor">
+                <label for="newPartitions">
+                  <span>Partitions</span>
+                  <input id="newPartitions" name="newPartitions" type="number" min="1" placeholder="Default: 1" aria-describedby="newPartitionsHint">
+                </label>
+                <label for="newReplication">
+                  <span>Replication</span>
+                  <input id="newReplication" name="newReplication" type="number" min="1" placeholder="Default: 1" aria-describedby="newReplicationHint">
+                </label>
+              </div>
+              <div class="topic-suggestions">
+                <p id="newPartitionsHint">Use 1 for a simple local topic or 3 to test parallel consumers.</p>
+                <p id="newReplicationHint">Replication cannot exceed the number of connected Kafka brokers.</p>
               </div>
               <button class="secondary" type="submit">Create Topic</button>
             </form>
           </section>
+
+          <section id="mqttTopicsPanel" class="panel mqtt-guidance-panel" data-mqtt-only hidden>
+            <div class="panel-header">
+              <h2>MQTT Topics</h2>
+              <span class="protocol-chip">MQTT</span>
+            </div>
+            <p id="mqttTopicGuidance" class="guidance-copy">MQTT topics are created when a message is published. Enter a topic in Producer, Consumer, or Data; MQTT brokers do not expose a standard topic list.</p>
+            <div class="recent-topics-header">
+              <h3>Recent topics</h3>
+              <span>this browser</span>
+            </div>
+            <div id="mqttRecentTopics" class="topic-list" aria-live="polite">
+              <div class="empty-state compact-empty-state">No recent MQTT topics</div>
+            </div>
+            <datalist id="mqttTopicSuggestions"></datalist>
+          </section>
         </aside>
+
+        <div id="railResizer" class="pane-resizer workspace-resizer" role="separator" aria-label="Resize connection and topics sidebar" aria-controls="workspaceRail" aria-orientation="vertical" aria-valuemin="240" aria-valuemax="520" tabindex="0"></div>
 
         <section class="workbench">
           <nav class="tabs" aria-label="Workspace tabs">
             <button class="tab active" type="button" data-tab="producer">Producer</button>
             <button class="tab" type="button" data-tab="consumer">Consumer</button>
+            <button id="dataTab" class="tab" type="button" data-tab="data">Data</button>
             <button class="tab" type="button" data-tab="events">Activity</button>
           </nav>
 
@@ -62,7 +109,7 @@
             <form id="producerForm" class="producer-grid">
               <section class="panel editor-panel">
                 <div class="panel-header">
-                  <h2>Produce Event</h2>
+                  <h2 id="producerHeading">Produce Event</h2>
                   <div class="segmented" role="group" aria-label="Value format">
                     <label>
                       <input type="radio" name="valueFormat" value="json" checked>
@@ -75,17 +122,21 @@
                   </div>
                 </div>
                 <div class="form-grid">
-                  <label>
+                  <label data-kafka-only>
                     <span>Topic</span>
                     <select id="producerTopic" name="topic" required>
                       <option value="">Connect to load topics</option>
                     </select>
                   </label>
-                  <label>
+                  <label data-mqtt-only hidden>
+                    <span>Topic</span>
+                    <input id="mqttProducerTopic" autocomplete="off" list="mqttTopicSuggestions" placeholder="sensors/temperature">
+                  </label>
+                  <label data-kafka-only>
                     <span>Key</span>
                     <input id="messageKey" name="key" autocomplete="off" placeholder="order-1001">
                   </label>
-                  <label>
+                  <label data-kafka-only>
                     <span>Partition</span>
                     <input id="partition" name="partition" type="number" min="0" placeholder="auto">
                   </label>
@@ -104,17 +155,39 @@
 
               <section class="panel side-panel">
                 <div class="panel-header compact-header">
-                  <h2>Headers</h2>
+                  <h2 id="headersHeading">Headers</h2>
                   <button id="addHeader" class="secondary compact-button" type="button">Add</button>
                 </div>
                 <div id="headerRows" class="header-rows" aria-label="Kafka headers"></div>
-                <label for="acks">Acks</label>
-                <select id="acks" name="acks">
+                <label for="acks" data-kafka-only>Acks</label>
+                <select id="acks" name="acks" data-kafka-only>
                   <option value="-1">All replicas</option>
                   <option value="1">Leader only</option>
                   <option value="0">Fire and forget</option>
                 </select>
-                <button class="primary produce-button" type="submit">Produce</button>
+                <div class="mqtt-delivery-controls" data-mqtt-only hidden>
+                  <div class="panel-header compact-header">
+                    <h2>MQTT Delivery</h2>
+                    <span class="protocol-chip">MQTT</span>
+                  </div>
+                  <label for="mqttQos">
+                    <span>QoS</span>
+                    <select id="mqttQos">
+                      <option value="0">0 · At most once</option>
+                      <option value="1">1 · At least once</option>
+                      <option value="2">2 · Exactly once</option>
+                    </select>
+                  </label>
+                  <label class="toggle mqtt-retain-toggle">
+                    <input id="mqttRetain" type="checkbox">
+                    <span>Retain latest message on broker</span>
+                  </label>
+                  <p class="field-hint">A retained MQTT message is the broker's latest value for this topic, not an event history.</p>
+                </div>
+                <div class="publish-action-row">
+                  <button id="publishButton" class="primary produce-button" type="submit"><span id="publishButtonLabel">Produce</span></button>
+                  <span id="publishFeedback" class="publish-feedback" role="status" aria-live="polite"></span>
+                </div>
                 <div id="produceResult" class="result-box" aria-live="polite"></div>
               </section>
 
@@ -122,7 +195,7 @@
                 <div class="panel-header producer-history-panel-header">
                   <div>
                     <h2 id="producerHistoryHeading">Saved Event Slots</h2>
-                    <p>The first three successful publishes fill A, B, and C. Select a populated slot to update only that event.</p>
+                    <p id="producerHistoryDescription">The first three successful publishes fill A, B, and C. Select a populated slot to update only that event.</p>
                   </div>
                   <div class="panel-actions producer-slot-actions">
                     <button id="newProducerEvent" class="ghost" type="button" disabled>New / untracked</button>
@@ -138,19 +211,39 @@
           <section id="consumerPanel" class="tab-panel">
             <section class="panel consumer-controls">
               <div class="form-grid consumer-form">
-                <label>
+                <label data-kafka-only>
                   <span>Topic</span>
                   <select id="consumerTopic">
                     <option value="">Connect to load topics</option>
                   </select>
                 </label>
-                <label>
+                <label data-mqtt-only hidden>
+                  <span>Topic filter</span>
+                  <input id="mqttConsumerTopic" autocomplete="off" list="mqttTopicSuggestions" placeholder="sensors/+/temperature">
+                </label>
+                <label data-kafka-only>
                   <span>Group ID</span>
                   <input id="groupId" autocomplete="off">
                 </label>
-                <label class="toggle">
+                <label class="toggle" data-kafka-only>
                   <input id="fromBeginning" type="checkbox">
                   <span>From beginning</span>
+                </label>
+                <label data-mqtt-only hidden>
+                  <span>Client ID</span>
+                  <input id="mqttClientId" autocomplete="off" placeholder="auto-generated">
+                </label>
+                <label data-mqtt-only hidden>
+                  <span>QoS</span>
+                  <select id="mqttConsumerQos">
+                    <option value="0">0 · At most once</option>
+                    <option value="1">1 · At least once</option>
+                    <option value="2">2 · Exactly once</option>
+                  </select>
+                </label>
+                <label class="toggle" data-mqtt-only hidden>
+                  <input id="mqttCleanSession" type="checkbox" checked>
+                  <span>Clean start</span>
                 </label>
                 <label class="toggle">
                   <input id="autoScroll" type="checkbox" checked>
@@ -160,23 +253,151 @@
               <div class="button-row">
                 <button id="startConsumer" class="primary" type="button">Start</button>
                 <button id="stopConsumer" class="secondary" type="button" disabled>Stop</button>
-                <button id="checkOffsets" class="secondary" type="button">Check Offsets</button>
+                <button id="checkOffsets" class="secondary" type="button" data-kafka-only>Check Offsets</button>
                 <button id="clearMessages" class="ghost" type="button">Clear</button>
               </div>
-              <div id="topicOffsets" class="offset-summary" aria-live="polite"></div>
+              <div id="topicOffsets" class="offset-summary" aria-live="polite" data-kafka-only></div>
+              <div id="mqttConsumerHint" class="offset-summary" data-mqtt-only hidden>MQTT consumption is live. A retained message may arrive immediately after subscribing. Disabling Clean start requires a stable client ID and keeps the broker session for one day.</div>
             </section>
 
             <section class="consumer-grid">
               <section class="panel stream-panel">
                 <div class="panel-header">
                   <h2>Messages</h2>
-                  <input id="messageFilter" class="filter" autocomplete="off" placeholder="filter">
+                  <div class="panel-actions">
+                    <input id="messageFilter" class="filter" autocomplete="off" placeholder="filter">
+                    <button id="toggleConsumerDetail" class="ghost compact-button" type="button" aria-controls="consumerDetailPanel" aria-expanded="true">Hide details</button>
+                  </div>
                 </div>
                 <div id="messageStream" class="message-stream" aria-live="polite"></div>
               </section>
-              <aside class="panel detail-panel">
+              <div id="consumerDetailResizer" class="pane-resizer detail-resizer" role="separator" aria-label="Resize selected message details" aria-controls="consumerDetailPanel" aria-orientation="vertical" aria-valuemin="280" aria-valuemax="720" tabindex="0"></div>
+              <aside id="consumerDetailPanel" class="panel detail-panel">
                 <h2>Selected Message</h2>
                 <pre id="messageDetail">{}</pre>
+              </aside>
+            </section>
+          </section>
+
+          <section id="dataPanel" class="tab-panel">
+            <section class="panel data-controls">
+              <div class="panel-header data-panel-header">
+                <div>
+                  <h2>Topic Data</h2>
+                  <p data-kafka-only>Browse messages still retained by Kafka, newest or oldest first.</p>
+                  <p data-mqtt-only hidden>Browse up to the latest 1,000 successful MQTT publishes made through this running console server.</p>
+                </div>
+                <button id="refreshData" class="secondary" type="button">Refresh</button>
+              </div>
+              <div class="data-toolbar">
+                <label data-kafka-only>
+                  <span>Topic</span>
+                  <select id="dataKafkaTopic">
+                    <option value="">Connect to load topics</option>
+                  </select>
+                </label>
+                <label data-mqtt-only hidden>
+                  <span>Topic</span>
+                  <input id="dataMqttTopic" autocomplete="off" list="mqttTopicSuggestions" placeholder="sensors/temperature">
+                </label>
+                <label data-kafka-only>
+                  <span>Partition</span>
+                  <select id="dataPartition">
+                    <option value="">All partitions</option>
+                  </select>
+                </label>
+                <label>
+                  <span>Sort</span>
+                  <select id="dataSort">
+                    <option value="newest">Newest first</option>
+                    <option value="oldest">Oldest first</option>
+                  </select>
+                </label>
+                <label class="data-search-field">
+                  <span>Search loaded events</span>
+                  <input id="dataSearch" autocomplete="off" placeholder="key, header, or body">
+                </label>
+                <label>
+                  <span>Page size</span>
+                  <select id="dataLimit">
+                    <option value="25">25</option>
+                    <option value="50" selected>50</option>
+                    <option value="100">100</option>
+                  </select>
+                </label>
+              </div>
+              <div id="dataStatus" class="offset-summary data-status" role="status" aria-live="polite">Connect and select a topic to browse its events.</div>
+            </section>
+
+            <section class="data-view-grid">
+              <section class="panel data-table-panel">
+                <div class="panel-header">
+                  <h2>Events</h2>
+                  <div class="panel-actions">
+                    <span id="dataLoadedCount" class="data-count">0 loaded</span>
+                    <button id="toggleDataDetail" class="ghost compact-button" type="button" aria-controls="dataDetailPanel" aria-expanded="true">Hide details</button>
+                  </div>
+                </div>
+                <div id="dataTable" class="data-table-wrap" role="region" aria-label="Topic events" tabindex="0">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Timestamp</th>
+                        <th scope="col" data-kafka-only>Partition</th>
+                        <th scope="col" data-kafka-only>Offset</th>
+                        <th scope="col" data-kafka-only>Key</th>
+                        <th scope="col">Headers</th>
+                        <th scope="col">Value</th>
+                      </tr>
+                    </thead>
+                    <tbody id="dataRows">
+                      <tr class="data-empty-row">
+                        <td colspan="6">No topic data loaded</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div class="data-load-more">
+                  <button id="loadMoreData" class="secondary" type="button" disabled>Load more</button>
+                </div>
+              </section>
+
+              <div id="dataDetailResizer" class="pane-resizer detail-resizer" role="separator" aria-label="Resize selected event details" aria-controls="dataDetailPanel" aria-orientation="vertical" aria-valuemin="280" aria-valuemax="720" tabindex="0"></div>
+              <aside id="dataDetailPanel" class="panel data-detail-panel" aria-labelledby="dataDetailHeading">
+                <div class="panel-header">
+                  <h2 id="dataDetailHeading">Selected Event</h2>
+                  <span id="dataDetailHint" class="data-detail-hint" role="status" aria-live="polite" aria-atomic="true">No events loaded</span>
+                </div>
+                <div id="dataMessageDetail" class="data-message-detail">
+                  <div id="dataMessageEmpty" class="data-detail-empty">No events loaded.</div>
+                  <div id="dataMessageContent" class="data-detail-content" hidden>
+                    <section class="data-detail-section" aria-labelledby="dataMetadataHeading">
+                      <h3 id="dataMetadataHeading">Event metadata</h3>
+                      <dl id="dataMessageMetadata" class="data-metadata-grid"></dl>
+                    </section>
+                    <section class="data-detail-section" aria-labelledby="dataHeadersHeading">
+                      <div class="data-detail-section-heading">
+                        <h3 id="dataHeadersHeading">Headers</h3>
+                        <span id="dataHeaderCount" class="data-count">0</span>
+                      </div>
+                      <div class="data-header-table-wrap">
+                        <table class="data-header-table">
+                          <thead>
+                            <tr>
+                              <th scope="col">Header</th>
+                              <th scope="col">Value</th>
+                            </tr>
+                          </thead>
+                          <tbody id="dataMessageHeaders"></tbody>
+                        </table>
+                      </div>
+                    </section>
+                    <section class="data-detail-section data-body-section" aria-labelledby="dataBodyHeading">
+                      <h3 id="dataBodyHeading">Body</h3>
+                      <pre id="dataMessageBody"></pre>
+                    </section>
+                  </div>
+                </div>
               </aside>
             </section>
           </section>

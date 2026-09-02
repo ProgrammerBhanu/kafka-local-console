@@ -9,8 +9,26 @@ import {
   storeProducerHistory,
   upsertProducerEventSlot
 } from './producer-history.js';
+import {
+  MESSAGING_SYSTEM,
+  activeConnection,
+  clampQos,
+  filterAndSortTopicData,
+  formatTopicDataBody,
+  messagingConfig,
+  normalizeTopicDataMessage
+} from './messaging-core.js';
+import {
+  DEFAULT_LAYOUT_STATE,
+  LAYOUT_PANE_BOUNDS,
+  LAYOUT_STORAGE_KEY,
+  clampPaneWidth,
+  parseLayoutState,
+  serializeLayoutState
+} from './layout-state.js';
 
 const PRODUCER_HISTORY_LOCK = 'kafka-local-console.producer-events.v2';
+const MQTT_RECENT_TOPICS_KEY = 'messaging-local-console.mqtt-recent-topics.v1';
 
 function readProducerHistoryState() {
   return loadProducerHistoryState(undefined, {
@@ -20,9 +38,38 @@ function readProducerHistoryState() {
 
 const initialProducerHistory = readProducerHistoryState();
 
+function loadRecentMqttTopics() {
+  try {
+    const topics = JSON.parse(localStorage.getItem(MQTT_RECENT_TOPICS_KEY) || '[]');
+    return Array.isArray(topics)
+      ? topics.map(String).map((topic) => topic.trim()).filter(Boolean).slice(0, 20)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadLayoutState() {
+  try {
+    return parseLayoutState(localStorage.getItem(LAYOUT_STORAGE_KEY));
+  } catch {
+    return { ...DEFAULT_LAYOUT_STATE };
+  }
+}
+
 const state = {
+  messagingSystem: MESSAGING_SYSTEM.KAFKA,
+  connections: {
+    kafka: 'localhost:9092',
+    mqtt: 'mqtt://localhost:1883'
+  },
+  connectionStatus: {
+    kafka: null,
+    mqtt: null
+  },
   brokers: 'localhost:9092',
   topics: [],
+  mqttTopics: loadRecentMqttTopics(),
   selectedTopic: '',
   producerHistory: initialProducerHistory.events,
   pendingProducerEvents: [],
@@ -31,7 +78,15 @@ const state = {
   selectedProducerSlot: null,
   messages: [],
   selectedMessageId: null,
-  consumer: null
+  consumer: null,
+  dataMessages: [],
+  selectedDataMessageId: null,
+  dataMeta: null,
+  dataRequestedLimit: 50,
+  dataLoadSequence: 0,
+  layout: loadLayoutState(),
+  railCollapsed: false,
+  publishFeedbackSequence: 0
 };
 
 const els = {
@@ -45,33 +100,82 @@ const els = {
   clearMessages: document.querySelector('#clearMessages'),
   clearProducerHistory: document.querySelector('#clearProducerHistory'),
   connectionBadge: document.querySelector('#connectionBadge'),
+  connectionEndpointHint: document.querySelector('#connectionEndpointHint'),
+  connectionEndpointLabel: document.querySelector('#connectionEndpointLabel'),
   connectionForm: document.querySelector('#connectionForm'),
+  connectButton: document.querySelector('#connectButton'),
+  consumerDetailPanel: document.querySelector('#consumerDetailPanel'),
+  consumerDetailResizer: document.querySelector('#consumerDetailResizer'),
   consumerTopic: document.querySelector('#consumerTopic'),
   createTopicForm: document.querySelector('#createTopicForm'),
+  dataDetailHint: document.querySelector('#dataDetailHint'),
+  dataDetailPanel: document.querySelector('#dataDetailPanel'),
+  dataDetailResizer: document.querySelector('#dataDetailResizer'),
+  dataHeaderCount: document.querySelector('#dataHeaderCount'),
+  dataHeadersHeading: document.querySelector('#dataHeadersHeading'),
   deleteTopic: document.querySelector('#deleteTopic'),
+  dataKafkaTopic: document.querySelector('#dataKafkaTopic'),
+  dataLimit: document.querySelector('#dataLimit'),
+  dataLoadedCount: document.querySelector('#dataLoadedCount'),
+  dataMessageBody: document.querySelector('#dataMessageBody'),
+  dataMessageContent: document.querySelector('#dataMessageContent'),
+  dataMessageDetail: document.querySelector('#dataMessageDetail'),
+  dataMessageEmpty: document.querySelector('#dataMessageEmpty'),
+  dataMessageHeaders: document.querySelector('#dataMessageHeaders'),
+  dataMessageMetadata: document.querySelector('#dataMessageMetadata'),
+  dataMqttTopic: document.querySelector('#dataMqttTopic'),
+  dataPartition: document.querySelector('#dataPartition'),
+  dataRows: document.querySelector('#dataRows'),
+  dataSearch: document.querySelector('#dataSearch'),
+  dataSort: document.querySelector('#dataSort'),
+  dataStatus: document.querySelector('#dataStatus'),
   fromBeginning: document.querySelector('#fromBeginning'),
   groupId: document.querySelector('#groupId'),
   headerRows: document.querySelector('#headerRows'),
+  headersHeading: document.querySelector('#headersHeading'),
   messageDetail: document.querySelector('#messageDetail'),
   messageFilter: document.querySelector('#messageFilter'),
   messageKey: document.querySelector('#messageKey'),
   messageStream: document.querySelector('#messageStream'),
   messageValue: document.querySelector('#messageValue'),
+  messagingSystemKafka: document.querySelector('#messagingSystemKafka'),
+  messagingSystemMqtt: document.querySelector('#messagingSystemMqtt'),
+  mqttCleanSession: document.querySelector('#mqttCleanSession'),
+  mqttClientId: document.querySelector('#mqttClientId'),
+  mqttConsumerQos: document.querySelector('#mqttConsumerQos'),
+  mqttConsumerTopic: document.querySelector('#mqttConsumerTopic'),
+  mqttProducerTopic: document.querySelector('#mqttProducerTopic'),
+  mqttQos: document.querySelector('#mqttQos'),
+  mqttRecentTopics: document.querySelector('#mqttRecentTopics'),
+  mqttRetain: document.querySelector('#mqttRetain'),
+  mqttTopicSuggestions: document.querySelector('#mqttTopicSuggestions'),
   newPartitions: document.querySelector('#newPartitions'),
   newProducerEvent: document.querySelector('#newProducerEvent'),
   newReplication: document.querySelector('#newReplication'),
   newTopic: document.querySelector('#newTopic'),
   partition: document.querySelector('#partition'),
+  publishButton: document.querySelector('#publishButton'),
+  publishButtonLabel: document.querySelector('#publishButtonLabel'),
+  publishFeedback: document.querySelector('#publishFeedback'),
   produceResult: document.querySelector('#produceResult'),
   producerForm: document.querySelector('#producerForm'),
+  producerHeading: document.querySelector('#producerHeading'),
   producerHistory: document.querySelector('#producerHistory'),
+  producerHistoryDescription: document.querySelector('#producerHistoryDescription'),
   producerHistoryStatus: document.querySelector('#producerHistoryStatus'),
   producerTopic: document.querySelector('#producerTopic'),
+  railResizer: document.querySelector('#railResizer'),
+  refreshData: document.querySelector('#refreshData'),
   refreshTopics: document.querySelector('#refreshTopics'),
   startConsumer: document.querySelector('#startConsumer'),
   stopConsumer: document.querySelector('#stopConsumer'),
+  toggleConsumerDetail: document.querySelector('#toggleConsumerDetail'),
+  toggleDataDetail: document.querySelector('#toggleDataDetail'),
+  toggleRail: document.querySelector('#toggleRail'),
+  loadMoreData: document.querySelector('#loadMoreData'),
   topicList: document.querySelector('#topicList'),
-  topicOffsets: document.querySelector('#topicOffsets')
+  topicOffsets: document.querySelector('#topicOffsets'),
+  workspace: document.querySelector('#workspace')
 };
 
 function nowLabel() {
@@ -110,6 +214,225 @@ function setResult(payload) {
   els.produceResult.textContent = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
 }
 
+function basePublishLabel() {
+  return isKafka() ? 'Produce' : 'Publish';
+}
+
+function resetPublishFeedback() {
+  state.publishFeedbackSequence += 1;
+  els.publishButton.disabled = false;
+  els.publishButton.removeAttribute('aria-busy');
+  els.publishButton.classList.remove('is-publishing', 'is-success', 'is-error');
+  els.publishButtonLabel.textContent = basePublishLabel();
+  els.publishFeedback.textContent = '';
+}
+
+function beginPublishFeedback() {
+  const sequence = ++state.publishFeedbackSequence;
+  els.publishButton.disabled = true;
+  els.publishButton.setAttribute('aria-busy', 'true');
+  els.publishButton.classList.remove('is-success', 'is-error');
+  els.publishButton.classList.add('is-publishing');
+  els.publishButtonLabel.textContent = isKafka() ? 'Producing…' : 'Publishing…';
+  els.publishFeedback.textContent = 'Sending event…';
+  return sequence;
+}
+
+function finishPublishFeedback(sequence, succeeded) {
+  if (sequence !== state.publishFeedbackSequence) {
+    return;
+  }
+
+  els.publishButton.disabled = false;
+  els.publishButton.removeAttribute('aria-busy');
+  els.publishButton.classList.remove('is-publishing');
+  els.publishButton.classList.add(succeeded ? 'is-success' : 'is-error');
+  els.publishButtonLabel.textContent = succeeded
+    ? (isKafka() ? 'Produced ✓' : 'Published ✓')
+    : 'Failed — retry';
+  els.publishFeedback.textContent = succeeded
+    ? 'Event sent successfully.'
+    : 'Event was not sent. Review the result below.';
+
+  setTimeout(() => {
+    if (sequence === state.publishFeedbackSequence) {
+      resetPublishFeedback();
+    }
+  }, succeeded ? 1600 : 2400);
+}
+
+function persistLayoutState() {
+  try {
+    localStorage.setItem(LAYOUT_STORAGE_KEY, serializeLayoutState(state.layout));
+  } catch {
+    // Layout preferences are optional and must never block messaging actions.
+  }
+}
+
+function renderLayoutState() {
+  const collapsed = state.layout.rightPaneCollapsed;
+  const sidebarWidth = effectivePaneWidth('sidebar');
+  els.workspace.style.setProperty('--sidebar-width', `${sidebarWidth}px`);
+  els.workspace.classList.toggle('rail-collapsed', state.railCollapsed);
+  const rightPaneWidth = effectivePaneWidth('rightPane');
+  els.workspace.style.setProperty('--right-pane-width', `${rightPaneWidth}px`);
+  els.toggleRail.textContent = state.railCollapsed ? 'Show sidebar' : 'Hide sidebar';
+  els.toggleRail.setAttribute('aria-expanded', String(!state.railCollapsed));
+  els.railResizer.setAttribute('aria-valuenow', String(sidebarWidth));
+  els.railResizer.setAttribute('aria-valuemax', String(paneBoundsForViewport('sidebar').max));
+
+  [els.consumerDetailPanel, els.dataDetailPanel].forEach((panel) => {
+    panel.hidden = collapsed;
+  });
+  [els.consumerDetailResizer, els.dataDetailResizer].forEach((resizer) => {
+    resizer.hidden = collapsed;
+    resizer.setAttribute('aria-valuenow', String(rightPaneWidth));
+    resizer.setAttribute('aria-valuemax', String(paneBoundsForViewport('rightPane').max));
+  });
+  [els.toggleConsumerDetail, els.toggleDataDetail].forEach((button) => {
+    button.textContent = collapsed ? 'Show details' : 'Hide details';
+    button.setAttribute('aria-expanded', String(!collapsed));
+  });
+  document.querySelector('.consumer-grid')?.classList.toggle('detail-collapsed', collapsed);
+  document.querySelector('.data-view-grid')?.classList.toggle('detail-collapsed', collapsed);
+}
+
+function paneBoundsForViewport(kind) {
+  const configured = kind === 'sidebar'
+    ? LAYOUT_PANE_BOUNDS.sidebar
+    : LAYOUT_PANE_BOUNDS.rightPane;
+  const workspaceStyles = getComputedStyle(els.workspace);
+  const workspaceInnerWidth = Math.max(
+    0,
+    els.workspace.clientWidth
+      - Number.parseFloat(workspaceStyles.paddingLeft || 0)
+      - Number.parseFloat(workspaceStyles.paddingRight || 0)
+  );
+
+  if (kind === 'sidebar') {
+    const reservedWorkbenchWidth = 720;
+    const gridChromeWidth = 24;
+    return {
+      ...configured,
+      max: Math.max(
+        configured.min,
+        Math.min(configured.max, workspaceInnerWidth - reservedWorkbenchWidth - gridChromeWidth)
+      )
+    };
+  }
+
+  const workbenchWidth = document.querySelector('.workbench')?.clientWidth || workspaceInnerWidth;
+  const reservedPrimaryPaneWidth = 420;
+  const gridChromeWidth = 8;
+  return {
+    ...configured,
+    max: Math.max(
+      configured.min,
+      Math.min(configured.max, workbenchWidth - reservedPrimaryPaneWidth - gridChromeWidth)
+    )
+  };
+}
+
+function effectivePaneWidth(kind) {
+  const field = kind === 'sidebar' ? 'sidebarWidth' : 'rightPaneWidth';
+  return clampPaneWidth(state.layout[field], paneBoundsForViewport(kind));
+}
+
+function setRightPaneCollapsed(collapsed, { persist = true } = {}) {
+  state.layout = {
+    ...state.layout,
+    rightPaneCollapsed: Boolean(collapsed)
+  };
+  renderLayoutState();
+  if (persist) {
+    persistLayoutState();
+  }
+}
+
+function resizePane(kind, width, { persist = false } = {}) {
+  const bounds = paneBoundsForViewport(kind);
+  const field = kind === 'sidebar' ? 'sidebarWidth' : 'rightPaneWidth';
+  state.layout = {
+    ...state.layout,
+    [field]: clampPaneWidth(width, bounds)
+  };
+  renderLayoutState();
+  if (persist) {
+    persistLayoutState();
+  }
+}
+
+function bindPaneResizer(resizer, kind) {
+  resizer.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) {
+      return;
+    }
+
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = effectivePaneWidth(kind);
+    resizer.classList.add('dragging');
+    document.body.classList.add('resizing-pane');
+    resizer.setPointerCapture?.(event.pointerId);
+
+    const move = (moveEvent) => {
+      const delta = moveEvent.clientX - startX;
+      resizePane(kind, startWidth + (kind === 'sidebar' ? delta : -delta));
+    };
+    const finish = (finishEvent) => {
+      if (resizer.hasPointerCapture?.(finishEvent.pointerId)) {
+        resizer.releasePointerCapture(finishEvent.pointerId);
+      }
+      resizer.classList.remove('dragging');
+      document.body.classList.remove('resizing-pane');
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      persistLayoutState();
+    };
+
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+  });
+
+  resizer.addEventListener('keydown', (event) => {
+    const bounds = paneBoundsForViewport(kind);
+    const step = event.shiftKey ? 64 : 16;
+    let width = effectivePaneWidth(kind);
+    if (event.key === 'Home') {
+      width = bounds.min;
+    } else if (event.key === 'End') {
+      width = bounds.max;
+    } else if (event.key === 'ArrowLeft') {
+      width += kind === 'sidebar' ? -step : step;
+    } else if (event.key === 'ArrowRight') {
+      width += kind === 'sidebar' ? step : -step;
+    } else {
+      return;
+    }
+
+    event.preventDefault();
+    resizePane(kind, width, { persist: true });
+  });
+
+  resizer.addEventListener('dblclick', () => {
+    resizePane(kind, paneBoundsForViewport(kind).fallback, { persist: true });
+  });
+}
+
+function resetTopicData(status = 'Connect and select or enter a topic to browse its events.') {
+  state.dataLoadSequence += 1;
+  state.dataMessages = [];
+  state.selectedDataMessageId = null;
+  state.dataMeta = null;
+  state.dataRequestedLimit = Number(els.dataLimit.value || 50);
+  renderTopicDataDetail(null);
+  els.dataStatus.textContent = status;
+  els.refreshData.disabled = false;
+  renderTopicData();
+}
+
 async function api(path, options = {}) {
   const response = await fetch(path, {
     ...options,
@@ -121,10 +444,199 @@ async function api(path, options = {}) {
   const payload = await response.json();
 
   if (!response.ok || payload.ok === false) {
+    if (
+      response.status === 404
+      && (
+        path.startsWith('/api/mqtt/')
+        || path.startsWith('/api/kafka/topic-data')
+      )
+    ) {
+      throw new Error('This app server is out of date. Restart npm start to load the MQTT and Topic Data APIs.');
+    }
     throw new Error(payload.error || `Request failed with ${response.status}`);
   }
 
   return payload;
+}
+
+function isKafka() {
+  return state.messagingSystem === MESSAGING_SYSTEM.KAFKA;
+}
+
+function currentConnection() {
+  return activeConnection(state.messagingSystem, state.connections);
+}
+
+function currentProducerTopic() {
+  return isKafka()
+    ? els.producerTopic.value.trim()
+    : els.mqttProducerTopic.value.trim();
+}
+
+function currentConsumerTopic() {
+  return isKafka()
+    ? els.consumerTopic.value.trim()
+    : els.mqttConsumerTopic.value.trim();
+}
+
+function currentDataTopic() {
+  return isKafka()
+    ? els.dataKafkaTopic.value.trim()
+    : els.dataMqttTopic.value.trim();
+}
+
+function persistRecentMqttTopics() {
+  try {
+    localStorage.setItem(MQTT_RECENT_TOPICS_KEY, JSON.stringify(state.mqttTopics));
+  } catch {
+    // Recent topics are only a convenience; broker operations must keep working.
+  }
+}
+
+function renderRecentMqttTopics() {
+  els.mqttTopicSuggestions.innerHTML = state.mqttTopics
+    .map((topic) => `<option value="${escapeHtml(topic)}"></option>`)
+    .join('');
+
+  if (!state.mqttTopics.length) {
+    els.mqttRecentTopics.innerHTML = '<div class="empty-state compact-empty-state">No recent MQTT topics</div>';
+    return;
+  }
+
+  els.mqttRecentTopics.innerHTML = state.mqttTopics.map((topic) => `
+    <button class="topic-row" type="button" data-mqtt-recent-topic="${escapeHtml(topic)}">
+      <span class="topic-name">${escapeHtml(topic)}</span>
+      <span class="topic-meta">Use</span>
+    </button>
+  `).join('');
+}
+
+function rememberMqttTopic(topic) {
+  const normalized = String(topic || '').trim();
+  if (!normalized || normalized.includes('+') || normalized.includes('#')) {
+    return;
+  }
+
+  state.mqttTopics = [
+    normalized,
+    ...state.mqttTopics.filter((item) => item !== normalized)
+  ].slice(0, 20);
+  persistRecentMqttTopics();
+  renderRecentMqttTopics();
+}
+
+function syncMqttTopicInputs(topic, options = {}) {
+  const normalized = String(topic || '').trim();
+  const settings = {
+    producer: true,
+    consumer: true,
+    data: true,
+    remember: true,
+    preserveData: false,
+    ...options
+  };
+  const producerTopicChanged = settings.producer
+    && els.mqttProducerTopic.value.trim() !== normalized;
+
+  const dataTopicChanged = settings.data && (
+    els.dataMqttTopic.value.trim() !== normalized
+    || (state.dataMeta && state.dataMeta.topic !== normalized)
+  );
+  if (dataTopicChanged && !settings.preserveData) {
+    resetTopicData();
+  }
+
+  if (settings.producer) {
+    els.mqttProducerTopic.value = normalized;
+  }
+  if (settings.consumer) {
+    els.mqttConsumerTopic.value = normalized;
+  }
+  if (settings.data) {
+    els.dataMqttTopic.value = normalized;
+  }
+  if (settings.remember) {
+    rememberMqttTopic(normalized);
+  }
+  if (producerTopicChanged) {
+    state.selectedProducerSlot = null;
+    state.producerSlotNotice = '';
+    renderProducerHistory();
+  }
+}
+
+function updateProtocolVisibility() {
+  document.querySelectorAll('[data-kafka-only]').forEach((element) => {
+    element.hidden = !isKafka();
+  });
+  document.querySelectorAll('[data-mqtt-only]').forEach((element) => {
+    element.hidden = isKafka();
+  });
+
+  els.producerTopic.disabled = !isKafka();
+  els.mqttProducerTopic.disabled = isKafka();
+  els.mqttProducerTopic.required = !isKafka();
+  els.messageKey.disabled = !isKafka();
+  els.partition.disabled = !isKafka();
+  els.acks.disabled = !isKafka();
+  els.mqttQos.disabled = isKafka();
+  els.mqttRetain.disabled = isKafka();
+  els.dataKafkaTopic.disabled = !isKafka();
+  els.dataMqttTopic.disabled = isKafka();
+  els.dataPartition.disabled = !isKafka();
+}
+
+function renderMessagingSystem() {
+  const config = messagingConfig(state.messagingSystem);
+  const status = state.connectionStatus[state.messagingSystem];
+
+  els.messagingSystemKafka.checked = isKafka();
+  els.messagingSystemMqtt.checked = !isKafka();
+  els.connectionEndpointLabel.textContent = config.connectionLabel;
+  els.connectionEndpointLabel.htmlFor = 'brokers';
+  els.brokers.value = currentConnection();
+  els.brokers.placeholder = config.connectionPlaceholder;
+  els.brokers.name = config.connectionQueryKey;
+  els.connectionEndpointHint.textContent = isKafka()
+    ? 'Enter one or more broker addresses separated by commas.'
+    : 'Use mqtt://, mqtts://, ws://, or wss://. Topics are created on publish.';
+  els.publishButtonLabel.textContent = isKafka() ? 'Produce' : 'Publish';
+  els.producerHeading.textContent = isKafka() ? 'Produce Event' : 'Publish Event';
+  els.headersHeading.textContent = isKafka() ? 'Headers' : 'MQTT 5 User Properties';
+  els.headerRows.setAttribute('aria-label', isKafka() ? 'Kafka headers' : 'MQTT 5 user properties');
+  els.producerHistoryDescription.textContent = isKafka()
+    ? 'The first three successful Kafka publishes fill A, B, and C. Select a populated slot to update only that event.'
+    : 'The first three successful MQTT publishes fill A, B, and C. Select a populated slot to update only that event.';
+  els.connectButton.textContent = `Connect ${config.label}`;
+  updateProtocolVisibility();
+  renderRecentMqttTopics();
+  setBadge(
+    status?.text || 'Disconnected',
+    status?.tone || 'neutral'
+  );
+}
+
+function selectMessagingSystem(system) {
+  const nextSystem = system === MESSAGING_SYSTEM.MQTT
+    ? MESSAGING_SYSTEM.MQTT
+    : MESSAGING_SYSTEM.KAFKA;
+  if (nextSystem === state.messagingSystem) {
+    return;
+  }
+
+  state.connections[state.messagingSystem] = els.brokers.value.trim()
+    || messagingConfig(state.messagingSystem).defaultConnection;
+  stopConsumer(false);
+  clearMessages();
+  state.messagingSystem = nextSystem;
+  state.selectedProducerSlot = null;
+  state.producerSlotNotice = '';
+  resetTopicData();
+  resetPublishFeedback();
+  els.produceResult.textContent = '';
+  renderMessagingSystem();
+  renderProducerHistory();
+  logActivity(`Switched to ${messagingConfig(nextSystem).label}.`, 'good');
 }
 
 function brokerQuery() {
@@ -173,26 +685,43 @@ function messagePreview(value) {
   return pretty || '(empty)';
 }
 
-function producerSlotsForTopic(topic = els.producerTopic.value.trim()) {
+function currentProducerConnection() {
+  return isKafka() ? state.brokers : state.connections.mqtt;
+}
+
+function producerSlotsForTopic(topic = currentProducerTopic()) {
   if (!topic) {
     return [];
   }
 
-  return producerSlotsFor(state.producerHistory, state.brokers, topic);
+  return producerSlotsFor(
+    state.producerHistory,
+    currentProducerConnection(),
+    topic,
+    state.messagingSystem
+  );
 }
 
 function producerEventDetails(event) {
   return JSON.stringify({
     slot: event.slot,
     producedAt: event.producedAt,
-    brokers: event.brokers,
+    messagingSystem: event.messagingSystem,
+    connection: event.brokers,
     topic: event.topic,
-    key: event.key,
-    partition: event.partition || 'auto',
+    ...(event.messagingSystem === MESSAGING_SYSTEM.KAFKA
+      ? {
+          key: event.key,
+          partition: event.partition || 'auto',
+          acks: event.acks
+        }
+      : {
+          qos: event.qos,
+          retain: event.retain
+        }),
     headers: event.headers,
     body: event.value,
     valueFormat: event.valueFormat,
-    acks: event.acks,
     deliveryResult: event.result
   }, null, 2);
 }
@@ -210,7 +739,8 @@ function formatDateTime(timestamp) {
 }
 
 function renderProducerHistory() {
-  const topic = els.producerTopic.value.trim();
+  const topic = currentProducerTopic();
+  const connection = currentProducerConnection();
   const slots = topic
     ? producerSlotsForTopic(topic)
     : PRODUCER_EVENT_SLOTS.map((slot) => ({ slot, event: null }));
@@ -224,7 +754,12 @@ function renderProducerHistory() {
   els.producerHistoryStatus.hidden = !notice;
 
   const nextAvailableSlot = topic
-    ? nextAvailableProducerSlot(state.producerHistory, state.brokers, topic)
+    ? nextAvailableProducerSlot(
+        state.producerHistory,
+        connection,
+        topic,
+        state.messagingSystem
+      )
     : null;
 
   els.producerHistory.innerHTML = slots.map(({ slot, event }) => {
@@ -265,16 +800,27 @@ function renderProducerHistory() {
           <dt>Topic</dt>
           <dd>${escapeHtml(event.topic)}</dd>
         </div>
+        ${event.messagingSystem === MESSAGING_SYSTEM.KAFKA ? `
+          <div>
+            <dt>Key</dt>
+            <dd>${escapeHtml(event.key || '(no key)')}</dd>
+          </div>
+          <div>
+            <dt>Partition</dt>
+            <dd>${escapeHtml(event.partition || 'auto')}</dd>
+          </div>
+        ` : `
+          <div>
+            <dt>QoS</dt>
+            <dd>${escapeHtml(event.qos)}</dd>
+          </div>
+          <div>
+            <dt>Retain</dt>
+            <dd>${event.retain ? 'Yes' : 'No'}</dd>
+          </div>
+        `}
         <div>
-          <dt>Key</dt>
-          <dd>${escapeHtml(event.key || '(no key)')}</dd>
-        </div>
-        <div>
-          <dt>Partition</dt>
-          <dd>${escapeHtml(event.partition || 'auto')}</dd>
-        </div>
-        <div>
-          <dt>Headers</dt>
+          <dt>${event.messagingSystem === MESSAGING_SYSTEM.MQTT ? 'Properties' : 'Headers'}</dt>
           <dd>${Object.keys(event.headers).length}</dd>
         </div>
       </dl>
@@ -302,7 +848,12 @@ function replaceHeaderRows(headers) {
 }
 
 function producerEventIdentity(event) {
-  return JSON.stringify([event.brokers, event.topic, event.slot]);
+  return JSON.stringify([
+    event.messagingSystem,
+    event.brokers,
+    event.topic,
+    event.slot
+  ]);
 }
 
 function producerEventTime(event) {
@@ -373,8 +924,9 @@ function selectedProducerEvent(history = state.producerHistory) {
 
   return producerSlotsFor(
     history,
-    state.brokers,
-    els.producerTopic.value.trim()
+    currentProducerConnection(),
+    currentProducerTopic(),
+    state.messagingSystem
   ).find(({ slot }) => slot === state.selectedProducerSlot)?.event || null;
 }
 
@@ -412,12 +964,18 @@ function restoreProducerEvent(slot) {
     return;
   }
 
-  syncTopicInputs(savedEvent.topic);
+  if (savedEvent.messagingSystem === MESSAGING_SYSTEM.KAFKA) {
+    syncTopicInputs(savedEvent.topic);
+    els.messageKey.value = savedEvent.key;
+    els.partition.value = savedEvent.partition;
+    els.acks.value = String(savedEvent.acks);
+  } else {
+    syncMqttTopicInputs(savedEvent.topic);
+    els.mqttQos.value = String(savedEvent.qos);
+    els.mqttRetain.checked = savedEvent.retain;
+  }
   state.selectedProducerSlot = slot;
   state.producerSlotNotice = '';
-  els.messageKey.value = savedEvent.key;
-  els.partition.value = savedEvent.partition;
-  els.acks.value = String(savedEvent.acks);
   els.messageValue.value = savedEvent.valueFormat === 'json'
     ? prettyValue(savedEvent.value)
     : savedEvent.value;
@@ -440,8 +998,9 @@ async function saveProducerEvent(
 ) {
   return withProducerHistoryLock(() => {
     const latest = readProducerHistoryState();
-    const showingEventScope = state.brokers === event.brokers
-      && els.producerTopic.value.trim() === event.topic;
+    const showingEventScope = state.messagingSystem === event.messagingSystem
+      && currentProducerConnection() === event.brokers
+      && currentProducerTopic() === event.topic;
     const reconciliation = latest.safeToWrite
       ? reconcilePendingProducerEvents(latest.events)
       : {
@@ -457,7 +1016,8 @@ async function saveProducerEvent(
       const currentSelectedEvent = producerSlotsFor(
         baseHistory,
         event.brokers,
-        event.topic
+        event.topic,
+        event.messagingSystem
       ).find(({ slot }) => slot === selectedSlot)?.event;
 
       if (!currentSelectedEvent || currentSelectedEvent.id !== selectedEventId) {
@@ -488,7 +1048,12 @@ async function saveProducerEvent(
     }
 
     const slot = selectedSlot
-      || nextAvailableProducerSlot(baseHistory, event.brokers, event.topic);
+      || nextAvailableProducerSlot(
+        baseHistory,
+        event.brokers,
+        event.topic,
+        event.messagingSystem
+      );
 
     if (!slot) {
       let persistedReconciliation = false;
@@ -567,8 +1132,9 @@ async function saveProducerEvent(
 }
 
 async function clearSelectedProducerHistory() {
-  const topic = els.producerTopic.value.trim();
-  const brokers = state.brokers;
+  const topic = currentProducerTopic();
+  const brokers = currentProducerConnection();
+  const messagingSystem = state.messagingSystem;
   const populatedSlots = producerSlotsForTopic(topic).filter(({ event }) => event);
   if (!populatedSlots.length) {
     return;
@@ -589,7 +1155,12 @@ async function clearSelectedProducerHistory() {
 
     const reconciliation = reconcilePendingProducerEvents(latest.events);
     state.pendingProducerEvents = reconciliation.pendingEvents;
-    const nextHistory = clearProducerEventsFor(reconciliation.events, brokers, topic);
+    const nextHistory = clearProducerEventsFor(
+      reconciliation.events,
+      brokers,
+      topic,
+      messagingSystem
+    );
     const persisted = storeProducerHistory(nextHistory);
 
     if (!persisted) {
@@ -605,7 +1176,11 @@ async function clearSelectedProducerHistory() {
 
     state.producerHistory = nextHistory;
     state.pendingProducerEvents = [];
-    if (state.brokers === brokers && els.producerTopic.value.trim() === topic) {
+    if (
+      state.messagingSystem === messagingSystem
+      && currentProducerConnection() === brokers
+      && currentProducerTopic() === topic
+    ) {
       state.selectedProducerSlot = null;
       state.producerSlotNotice = '';
     }
@@ -686,8 +1261,13 @@ function startNewProducerEvent() {
   }
 }
 
-function syncTopicInputs(topic) {
-  if (state.selectedTopic !== topic) {
+function syncTopicInputs(topic, options = {}) {
+  const topicChanged = state.selectedTopic !== topic;
+  if (topicChanged && !options.preserveData) {
+    resetTopicData();
+  }
+
+  if (topicChanged) {
     state.selectedProducerSlot = null;
     state.producerSlotNotice = '';
   }
@@ -699,9 +1279,12 @@ function syncTopicInputs(topic) {
   if ([...els.consumerTopic.options].some((option) => option.value === topic)) {
     els.consumerTopic.value = topic;
   }
+  if ([...els.dataKafkaTopic.options].some((option) => option.value === topic)) {
+    els.dataKafkaTopic.value = topic;
+  }
   els.deleteTopic.disabled = !topic;
 
-  document.querySelectorAll('.topic-row').forEach((row) => {
+  els.topicList.querySelectorAll('.topic-row').forEach((row) => {
     row.classList.toggle('active', row.dataset.topic === topic);
   });
 
@@ -715,6 +1298,7 @@ function renderTopicOptions() {
 
   els.producerTopic.innerHTML = options;
   els.consumerTopic.innerHTML = options;
+  els.dataKafkaTopic.innerHTML = options;
 }
 
 function renderTopics() {
@@ -737,7 +1321,7 @@ function renderTopics() {
     </button>
   `).join('');
 
-  document.querySelectorAll('.topic-row').forEach((button) => {
+  els.topicList.querySelectorAll('.topic-row').forEach((button) => {
     button.addEventListener('click', () => syncTopicInputs(button.dataset.topic));
   });
 }
@@ -759,21 +1343,47 @@ async function refreshTopics() {
 
 async function connect(event) {
   event?.preventDefault();
-  const brokers = els.brokers.value.trim() || 'localhost:9092';
-  if (state.brokers !== brokers) {
+  const system = state.messagingSystem;
+  const connection = els.brokers.value.trim()
+    || messagingConfig(system).defaultConnection;
+  if (state.connections[system] !== connection) {
+    resetTopicData();
     state.selectedProducerSlot = null;
     state.producerSlotNotice = '';
   }
-  state.brokers = brokers;
-  renderProducerHistory();
+  state.connections[system] = connection;
   setBadge('Connecting', 'warn');
 
   try {
+    if (system === MESSAGING_SYSTEM.MQTT) {
+      const params = new URLSearchParams({ broker: connection });
+      const payload = await api(`/api/mqtt/health?${params.toString()}`);
+      const text = 'MQTT broker connected';
+      state.connectionStatus.mqtt = { text, tone: 'good' };
+      setBadge(text, 'good');
+      renderProducerHistory();
+      logActivity(`Connected to MQTT at ${payload.broker}.`, 'good');
+      return;
+    }
+
+    const brokers = connection;
+    if (state.brokers !== brokers) {
+      state.selectedProducerSlot = null;
+      state.producerSlotNotice = '';
+    }
+    state.brokers = brokers;
+    renderProducerHistory();
     const payload = await api(`/api/health?${brokerQuery()}`);
-    setBadge(`${payload.brokerCount} broker connected`, 'good');
+    const text = `${payload.brokerCount} broker connected`;
+    state.connectionStatus.kafka = { text, tone: 'good' };
+    setBadge(text, 'good');
+    els.newReplication.max = String(payload.brokerCount);
+    els.newReplication.placeholder = `Suggested: ${Math.min(3, payload.brokerCount)}`;
+    document.querySelector('#newReplicationHint').textContent = `Use up to ${payload.brokerCount}; 1 is recommended for this connected cluster.`;
     logActivity(`Connected to ${payload.brokers.join(', ')}.`, 'good');
     await refreshTopics();
   } catch (error) {
+    state.connectionStatus[system] = { text: 'Connection failed', tone: 'bad' };
     setBadge('Connection failed', 'bad');
     logActivity(error.message, 'bad');
   }
@@ -844,12 +1454,35 @@ async function deleteSelectedTopic() {
   }
 }
 
+async function publishMqttEvent(producerEvent) {
+  if (!producerEvent.topic) {
+    throw new Error('MQTT publish topic is required.');
+  }
+
+  const payload = await api('/api/mqtt/publish', {
+    method: 'POST',
+    body: JSON.stringify({
+      broker: producerEvent.brokers,
+      topic: producerEvent.topic,
+      value: producerEvent.value,
+      qos: producerEvent.qos,
+      retain: producerEvent.retain,
+      headers: producerEvent.headers
+    })
+  });
+
+  rememberMqttTopic(producerEvent.topic);
+  return payload;
+}
+
 async function produce(event) {
   event.preventDefault();
+  const feedbackSequence = beginPublishFeedback();
+  let succeeded = false;
 
   try {
-    const topic = els.producerTopic.value.trim();
     const value = currentMessageValue();
+    const topic = currentProducerTopic();
     const selectedEntry = state.selectedProducerSlot
       ? producerSlotsForTopic(topic)
         .find(({ slot, event }) => slot === state.selectedProducerSlot && event)
@@ -860,50 +1493,70 @@ async function produce(event) {
       state.selectedProducerSlot = null;
     }
 
+    const headers = {
+      ...collectHeaders(),
+      ...(!isKafka()
+        ? {
+            'content-type': selectedFormat() === 'json'
+              ? 'application/json'
+              : 'text/plain'
+          }
+        : {})
+    };
     const producerEvent = {
       producedAt: new Date().toISOString(),
-      brokers: state.brokers,
+      messagingSystem: state.messagingSystem,
+      brokers: currentProducerConnection(),
       topic,
-      key: els.messageKey.value,
-      partition: els.partition.value,
-      headers: collectHeaders(),
-      acks: Number(els.acks.value),
+      key: isKafka() ? els.messageKey.value : '',
+      partition: isKafka() ? els.partition.value : '',
+      headers,
+      acks: isKafka() ? Number(els.acks.value) : -1,
       value,
-      valueFormat: selectedFormat()
+      valueFormat: selectedFormat(),
+      qos: isKafka() ? null : clampQos(els.mqttQos.value),
+      retain: isKafka() ? false : els.mqttRetain.checked
     };
-    const payload = await api('/api/produce', {
-      method: 'POST',
-      body: JSON.stringify({
-        brokers: producerEvent.brokers,
-        topic: producerEvent.topic,
-        key: producerEvent.key,
-        partition: producerEvent.partition,
-        headers: producerEvent.headers,
-        acks: producerEvent.acks,
-        value: producerEvent.value
-      })
-    });
+    const kafkaPublish = producerEvent.messagingSystem === MESSAGING_SYSTEM.KAFKA;
+    const payload = kafkaPublish
+      ? await api('/api/produce', {
+          method: 'POST',
+          body: JSON.stringify({
+            brokers: producerEvent.brokers,
+            topic: producerEvent.topic,
+            key: producerEvent.key,
+            partition: producerEvent.partition,
+            headers: producerEvent.headers,
+            acks: producerEvent.acks,
+            value: producerEvent.value
+          })
+        })
+      : await publishMqttEvent(producerEvent);
 
     const slot = await saveProducerEvent({
       ...producerEvent,
-      result: payload.result
+      result: kafkaPublish ? payload.result : payload
     }, selectedSlot, selectedEventId);
 
     if (slot) {
+      const action = kafkaPublish ? 'Produced' : 'Published';
       logActivity(
         selectedSlot
-          ? `Produced message and updated slot ${slot} for ${topic}.`
-          : `Produced message and saved it in slot ${slot} for ${topic}.`,
+          ? `${action} message and updated slot ${slot} for ${topic}.`
+          : `${action} message and saved it in slot ${slot} for ${topic}.`,
         'good'
       );
     } else if (slot === null) {
-      logActivity(`Produced message to ${topic} without changing saved producer slots.`, 'good');
+      logActivity(`${kafkaPublish ? 'Produced' : 'Published'} message to ${topic} without changing saved producer slots.`, 'good');
     }
 
     setResult(payload);
+    succeeded = true;
   } catch (error) {
     setResult(error.message);
     logActivity(error.message, 'bad');
+  } finally {
+    finishPublishFeedback(feedbackSequence, succeeded);
   }
 }
 
@@ -931,6 +1584,11 @@ function syncHeaderRemoveButtons() {
 }
 
 function messageId(message) {
+  if (message.system === MESSAGING_SYSTEM.MQTT) {
+    return message.id
+      || `mqtt:${message.topic}:${message.messageId ?? message.offset ?? ''}:${message.timestamp ?? ''}`;
+  }
+
   return `${message.topic}:${message.partition}:${message.offset}`;
 }
 
@@ -947,10 +1605,11 @@ function renderMessages() {
 
   els.messageStream.innerHTML = messages.map((message) => {
     const id = messageId(message);
+    const mqtt = message.system === MESSAGING_SYSTEM.MQTT;
     return `
       <button class="message-row ${id === state.selectedMessageId ? 'active' : ''}" type="button" data-id="${escapeHtml(id)}">
-        <span class="message-offset">#${escapeHtml(message.offset)}</span>
-        <span class="message-key">${escapeHtml(message.key || '(no key)')}</span>
+        <span class="message-offset">${mqtt ? `QoS ${escapeHtml(message.qos)}` : `#${escapeHtml(message.offset)}`}</span>
+        <span class="message-key">${mqtt ? (message.retain ? 'retained' : 'live') : escapeHtml(message.key || '(no key)')}</span>
         <span class="message-value">${escapeHtml(messagePreview(message.value))}</span>
         <span class="message-time">${escapeHtml(formatTime(message.timestamp))}</span>
       </button>
@@ -995,6 +1654,11 @@ function replayGroupId(baseGroupId) {
 }
 
 async function checkConsumerTopic() {
+  if (!isKafka()) {
+    logActivity('MQTT does not expose Kafka-style offsets.', 'warn');
+    return;
+  }
+
   const topic = els.consumerTopic.value.trim();
   if (!topic) {
     logActivity('Consumer topic is required.', 'bad');
@@ -1020,39 +1684,76 @@ async function checkConsumerTopic() {
 }
 
 function startConsumer() {
-  const topic = els.consumerTopic.value.trim();
+  const topic = currentConsumerTopic();
   if (!topic) {
     logActivity('Consumer topic is required.', 'bad');
     return;
   }
 
-  stopConsumer();
-  syncTopicInputs(topic);
+  if (
+    !isKafka()
+    && !els.mqttCleanSession.checked
+    && !els.mqttClientId.value.trim()
+  ) {
+    logActivity('A stable MQTT client ID is required when Clean start is disabled.', 'bad');
+    return;
+  }
 
-  const groupId = els.fromBeginning.checked
-    ? replayGroupId(els.groupId.value)
-    : (els.groupId.value.trim() || `kafka-local-console-${Date.now()}`);
+  stopConsumer(false);
+  let sourceUrl;
+  if (isKafka()) {
+    syncTopicInputs(topic);
+    const groupId = els.fromBeginning.checked
+      ? replayGroupId(els.groupId.value)
+      : (els.groupId.value.trim() || `kafka-local-console-${Date.now()}`);
+    els.groupId.value = groupId;
+    const params = new URLSearchParams({
+      brokers: state.brokers,
+      topic,
+      groupId,
+      fromBeginning: els.fromBeginning.checked ? 'true' : 'false'
+    });
+    sourceUrl = `/api/consume?${params.toString()}`;
+  } else {
+    syncMqttTopicInputs(topic, {
+      producer: false,
+      data: false
+    });
+    const params = new URLSearchParams({
+      broker: state.connections.mqtt,
+      topic,
+      qos: String(clampQos(els.mqttConsumerQos.value)),
+      clean: els.mqttCleanSession.checked ? 'true' : 'false'
+    });
+    const clientId = els.mqttClientId.value.trim();
+    if (clientId) {
+      params.set('clientId', clientId);
+    }
+    sourceUrl = `/api/mqtt/consume?${params.toString()}`;
+  }
 
-  els.groupId.value = groupId;
-
-  const params = new URLSearchParams({
-    brokers: state.brokers,
-    topic,
-    groupId,
-    fromBeginning: els.fromBeginning.checked ? 'true' : 'false'
-  });
-
-  state.consumer = new EventSource(`/api/consume?${params.toString()}`);
+  state.consumer = new EventSource(sourceUrl);
   els.startConsumer.disabled = true;
   els.stopConsumer.disabled = false;
 
   state.consumer.addEventListener('ready', (event) => {
     const payload = JSON.parse(event.data);
-    logActivity(`Consumer started for ${payload.topic} as ${payload.groupId}.`, 'good');
+    logActivity(
+      payload.system === MESSAGING_SYSTEM.MQTT
+        ? `MQTT subscription started for ${payload.topic} at QoS ${payload.qos}.`
+        : `Consumer started for ${payload.topic} as ${payload.groupId}.`,
+      'good'
+    );
   });
 
   state.consumer.addEventListener('message', (event) => {
-    const message = JSON.parse(event.data);
+    const rawMessage = JSON.parse(event.data);
+    const message = rawMessage.system === MESSAGING_SYSTEM.MQTT
+      ? {
+          ...rawMessage,
+          ...normalizeTopicDataMessage(rawMessage, MESSAGING_SYSTEM.MQTT)
+        }
+      : rawMessage;
     state.messages.push(message);
     state.messages = state.messages.slice(-500);
     state.selectedMessageId = messageId(message);
@@ -1078,6 +1779,7 @@ function startConsumer() {
 }
 
 function stopConsumer(announce = true) {
+  const hadConsumer = Boolean(state.consumer);
   if (state.consumer) {
     state.consumer.close();
     state.consumer = null;
@@ -1086,8 +1788,263 @@ function stopConsumer(announce = true) {
   els.startConsumer.disabled = false;
   els.stopConsumer.disabled = true;
 
-  if (announce) {
+  if (announce && hadConsumer) {
     logActivity('Consumer stopped.', 'warn');
+  }
+}
+
+function dataMessageId(message) {
+  return message.id || `${message.system}:${message.topic}:${message.partition ?? ''}:${message.offset || message.timestamp}`;
+}
+
+function renderDataPartitions(partitions = []) {
+  const selected = els.dataPartition.value;
+  els.dataPartition.innerHTML = [
+    '<option value="">All partitions</option>',
+    ...partitions.map((partition) => (
+      `<option value="${escapeHtml(partition.partition)}">Partition ${escapeHtml(partition.partition)}</option>`
+    ))
+  ].join('');
+
+  if ([...els.dataPartition.options].some((option) => option.value === selected)) {
+    els.dataPartition.value = selected;
+  }
+}
+
+function visibleTopicData() {
+  const topic = currentDataTopic();
+  const partition = els.dataPartition.value;
+  return filterAndSortTopicData(state.dataMessages, {
+    system: state.messagingSystem,
+    topic,
+    query: els.dataSearch.value,
+    sort: els.dataSort.value
+  }).filter((message) => (
+    !isKafka()
+    || partition === ''
+    || String(message.partition) === partition
+  ));
+}
+
+function renderTopicDataDetail(message, { hasMessages = Boolean(state.dataMessages.length) } = {}) {
+  if (!message) {
+    els.dataMessageEmpty.hidden = false;
+    els.dataMessageContent.hidden = true;
+    els.dataMessageMetadata.innerHTML = '';
+    els.dataMessageHeaders.innerHTML = '';
+    els.dataMessageBody.textContent = '';
+    els.dataHeaderCount.textContent = '0';
+    els.dataMessageEmpty.textContent = hasMessages
+      ? 'Select an event to view its metadata, headers, and body.'
+      : 'No events loaded.';
+    els.dataDetailHint.textContent = hasMessages ? 'Select an event' : 'No events loaded';
+    return;
+  }
+
+  const kafka = message.system === MESSAGING_SYSTEM.KAFKA;
+  const timestamp = new Date(message.timestamp);
+  const metadata = [
+    ['System', kafka ? 'Kafka' : 'MQTT'],
+    ['Topic', message.topic],
+    ['Timestamp', Number.isNaN(timestamp.getTime()) ? message.timestamp : timestamp.toISOString()],
+    ...(kafka
+      ? [
+          ['Key', message.key || '—'],
+          ['Partition', message.partition],
+          ['Offset', message.offset]
+        ]
+      : [
+          ['QoS', message.qos],
+          ['Retained', message.retain ? 'Yes' : 'No'],
+          ['Packet ID', message.packetId || message.messageId || '—']
+        ]),
+    ['Size', `${message.size ?? 0} bytes`]
+  ];
+  const headers = Object.entries(message.headers || {});
+  const body = formatTopicDataBody(message.value);
+
+  els.dataMessageMetadata.innerHTML = metadata.map(([label, value]) => `
+    <dt>${escapeHtml(label)}</dt>
+    <dd>${escapeHtml(value ?? '—')}</dd>
+  `).join('');
+  els.dataHeadersHeading.textContent = kafka ? 'Headers' : 'User properties';
+  els.dataHeaderCount.textContent = String(headers.length);
+  els.dataMessageHeaders.innerHTML = headers.length
+    ? headers.map(([key, value]) => `
+        <tr>
+          <td>${escapeHtml(key)}</td>
+          <td>${escapeHtml(value)}</td>
+        </tr>
+      `).join('')
+    : `<tr><td class="data-header-empty" colspan="2">This event has no ${kafka ? 'headers' : 'user properties'}.</td></tr>`;
+  els.dataMessageBody.textContent = body.empty
+    ? 'This event has an empty body.'
+    : body.text;
+  els.dataDetailHint.textContent = kafka
+    ? `Partition ${message.partition} · Offset ${message.offset}`
+    : `QoS ${message.qos}${message.retain ? ' · retained' : ''}`;
+  els.dataMessageEmpty.hidden = true;
+  els.dataMessageContent.hidden = false;
+}
+
+function selectTopicDataMessage(id) {
+  const message = state.dataMessages.find((item) => dataMessageId(item) === id);
+  if (!message) {
+    return;
+  }
+
+  state.selectedDataMessageId = id;
+  if (state.layout.rightPaneCollapsed) {
+    setRightPaneCollapsed(false);
+  }
+  els.dataRows.querySelectorAll('[data-data-message-id]').forEach((row) => {
+    const selected = row.dataset.dataMessageId === id;
+    row.classList.toggle('active', selected);
+    row.querySelector('[data-select-data-message]')?.setAttribute('aria-current', String(selected));
+    const button = row.querySelector('[data-select-data-message]');
+    if (button) {
+      button.tabIndex = selected ? 0 : -1;
+    }
+  });
+  renderTopicDataDetail(message, { hasMessages: true });
+}
+
+function renderTopicData() {
+  const messages = visibleTopicData();
+  const kafka = isKafka();
+  const selectedMessage = messages.find((message) => (
+    dataMessageId(message) === state.selectedDataMessageId
+  )) || null;
+  state.selectedDataMessageId = selectedMessage
+    ? dataMessageId(selectedMessage)
+    : null;
+  renderTopicDataDetail(selectedMessage, { hasMessages: messages.length > 0 });
+  els.dataLoadedCount.textContent = messages.length === state.dataMessages.length
+    ? `${state.dataMessages.length} loaded`
+    : `${messages.length} shown · ${state.dataMessages.length} loaded`;
+
+  if (!messages.length) {
+    els.dataRows.innerHTML = `
+      <tr class="data-empty-row">
+        <td colspan="${kafka ? 6 : 3}">No topic data loaded</td>
+      </tr>
+    `;
+  } else {
+    els.dataRows.innerHTML = messages.map((message, index) => {
+      const id = dataMessageId(message);
+      const headerCount = Object.keys(message.headers || {}).length;
+      const selected = id === state.selectedDataMessageId;
+      const keyboardTarget = selected || (!state.selectedDataMessageId && index === 0);
+      return `
+        <tr class="${selected ? 'active' : ''}" data-data-message-id="${escapeHtml(id)}">
+          <td><button class="data-event-select" type="button" data-select-data-message aria-controls="dataDetailPanel" aria-current="${selected}" tabindex="${keyboardTarget ? '0' : '-1'}">${escapeHtml(formatDateTime(message.timestamp))}</button></td>
+          ${kafka ? `<td>${escapeHtml(message.partition)}</td>` : ''}
+          ${kafka ? `<td><code>${escapeHtml(message.offset)}</code></td>` : ''}
+          ${kafka ? `<td><code>${escapeHtml(message.key || '(no key)')}</code></td>` : ''}
+          <td>${kafka ? headerCount : `QoS ${escapeHtml(message.qos)} · ${headerCount} props`}</td>
+          <td><code>${escapeHtml(messagePreview(message.value))}</code></td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  els.loadMoreData.disabled = !state.dataMeta?.truncated
+    || state.dataRequestedLimit >= 1000;
+}
+
+async function loadTopicData({ loadMore = false } = {}) {
+  const system = state.messagingSystem;
+  const kafka = system === MESSAGING_SYSTEM.KAFKA;
+  const connection = currentConnection();
+  const topic = currentDataTopic();
+  if (!topic) {
+    els.dataStatus.textContent = 'Select or enter a topic to browse its events.';
+    return;
+  }
+
+  const pageSize = Number(els.dataLimit.value || 50);
+  state.dataRequestedLimit = loadMore
+    ? Math.min(1000, state.dataRequestedLimit + pageSize)
+    : pageSize;
+  const requestedLimit = state.dataRequestedLimit;
+  const requestId = ++state.dataLoadSequence;
+  if (!loadMore) {
+    state.dataMessages = [];
+    state.selectedDataMessageId = null;
+    state.dataMeta = null;
+    renderTopicData();
+  }
+  els.refreshData.disabled = true;
+  els.loadMoreData.disabled = true;
+  els.dataStatus.textContent = kafka
+    ? `Loading a Kafka snapshot for ${topic}...`
+    : `Loading MQTT events captured for ${topic}...`;
+
+  try {
+    let payload;
+    if (kafka) {
+      const params = new URLSearchParams({
+        brokers: connection,
+        topic,
+        limit: String(requestedLimit),
+        sort: els.dataSort.value
+      });
+      if (els.dataPartition.value !== '') {
+        params.set('partition', els.dataPartition.value);
+      }
+      payload = await api(`/api/kafka/topic-data?${params.toString()}`);
+    } else {
+      const params = new URLSearchParams({
+        broker: connection,
+        topic,
+        limit: String(requestedLimit)
+      });
+      payload = await api(`/api/mqtt/topic-data?${params.toString()}`);
+    }
+
+    if (
+      requestId !== state.dataLoadSequence
+      || system !== state.messagingSystem
+      || connection !== currentConnection()
+      || topic !== currentDataTopic()
+    ) {
+      return;
+    }
+
+    if (kafka) {
+      syncTopicInputs(topic, { preserveData: true });
+      renderDataPartitions(payload.partitions);
+    } else {
+      syncMqttTopicInputs(topic, { preserveData: true });
+      renderDataPartitions([]);
+    }
+
+    state.dataMessages = payload.messages.map((message) => normalizeTopicDataMessage(
+      message,
+      system
+    ));
+    state.dataMeta = payload;
+    state.selectedDataMessageId = null;
+    renderTopicData();
+
+    if (kafka) {
+      const qualifier = payload.timedOut ? ' Snapshot timed out before every partition completed.' : '';
+      els.dataStatus.textContent = `Loaded ${state.dataMessages.length} of ${payload.totalMessages} retained Kafka events.${payload.truncated ? ' Increase page size or load more to inspect additional events.' : ''}${qualifier}`;
+    } else {
+      els.dataStatus.textContent = `Loaded ${state.dataMessages.length} MQTT events from the latest ${payload.archiveLimit || 1000} successful publishes kept by this console server.${payload.truncated ? ' Load more to inspect earlier captured events.' : ''}`;
+    }
+    logActivity(`Loaded topic data for ${topic} from ${messagingConfig(system).label}.`, 'good');
+  } catch (error) {
+    if (requestId !== state.dataLoadSequence) {
+      return;
+    }
+    els.dataStatus.textContent = error.message;
+    logActivity(error.message, 'bad');
+  } finally {
+    if (requestId === state.dataLoadSequence) {
+      els.refreshData.disabled = false;
+      renderTopicData();
+    }
   }
 }
 
@@ -1099,6 +2056,13 @@ function switchTab(tabName) {
   document.querySelectorAll('.tab-panel').forEach((panel) => {
     panel.classList.toggle('active', panel.id === `${tabName}Panel`);
   });
+
+  if (tabName === 'data' && currentDataTopic()) {
+    loadTopicData().catch((error) => {
+      els.dataStatus.textContent = error.message;
+      logActivity(error.message, 'bad');
+    });
+  }
 }
 
 function clearMessages() {
@@ -1109,12 +2073,38 @@ function clearMessages() {
 }
 
 function bindEvents() {
+  const requestTopicData = (options) => {
+    loadTopicData(options).catch((error) => {
+      els.dataStatus.textContent = error.message;
+      logActivity(error.message, 'bad');
+    });
+  };
+
   window.addEventListener('storage', (event) => {
     syncProducerHistoryFromStorage(event).catch((error) => {
       logActivity(`Could not synchronize producer slots: ${error.message}`, 'warn');
     });
+    if (event.key === LAYOUT_STORAGE_KEY) {
+      state.layout = parseLayoutState(event.newValue);
+      renderLayoutState();
+    }
   });
+  els.toggleRail.addEventListener('click', () => {
+    state.railCollapsed = !state.railCollapsed;
+    renderLayoutState();
+  });
+  [els.toggleConsumerDetail, els.toggleDataDetail].forEach((button) => {
+    button.addEventListener('click', () => {
+      setRightPaneCollapsed(!state.layout.rightPaneCollapsed);
+    });
+  });
+  bindPaneResizer(els.railResizer, 'sidebar');
+  bindPaneResizer(els.consumerDetailResizer, 'rightPane');
+  bindPaneResizer(els.dataDetailResizer, 'rightPane');
   els.connectionForm.addEventListener('submit', connect);
+  document.querySelectorAll('input[name="messagingSystem"]').forEach((input) => {
+    input.addEventListener('change', () => selectMessagingSystem(input.value));
+  });
   els.createTopicForm.addEventListener('submit', createTopic);
   els.deleteTopic.addEventListener('click', deleteSelectedTopic);
   els.producerForm.addEventListener('submit', produce);
@@ -1132,6 +2122,35 @@ function bindEvents() {
     }
   });
   els.consumerTopic.addEventListener('change', () => syncTopicInputs(els.consumerTopic.value));
+  els.dataKafkaTopic.addEventListener('change', () => {
+    resetTopicData();
+    syncTopicInputs(els.dataKafkaTopic.value, { preserveData: true });
+  });
+  els.mqttRecentTopics.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-mqtt-recent-topic]');
+    if (button) {
+      syncMqttTopicInputs(button.dataset.mqttRecentTopic);
+    }
+  });
+  els.mqttProducerTopic.addEventListener('change', () => {
+    state.selectedProducerSlot = null;
+    state.producerSlotNotice = '';
+    syncMqttTopicInputs(els.mqttProducerTopic.value, { consumer: false });
+    renderProducerHistory();
+  });
+  els.mqttConsumerTopic.addEventListener('change', () => {
+    syncMqttTopicInputs(els.mqttConsumerTopic.value, {
+      producer: false,
+      data: false
+    });
+  });
+  els.dataMqttTopic.addEventListener('change', () => {
+    resetTopicData();
+    syncMqttTopicInputs(els.dataMqttTopic.value, {
+      consumer: false,
+      preserveData: true
+    });
+  });
   els.refreshTopics.addEventListener('click', () => refreshTopics().catch((error) => logActivity(error.message, 'bad')));
   els.startConsumer.addEventListener('click', startConsumer);
   els.stopConsumer.addEventListener('click', () => stopConsumer());
@@ -1149,6 +2168,42 @@ function bindEvents() {
   els.clearMessages.addEventListener('click', clearMessages);
   els.clearActivity.addEventListener('click', () => { els.activityLog.innerHTML = ''; });
   els.messageFilter.addEventListener('input', renderMessages);
+  els.refreshData.addEventListener('click', () => requestTopicData());
+  els.loadMoreData.addEventListener('click', () => requestTopicData({ loadMore: true }));
+  els.dataSearch.addEventListener('input', renderTopicData);
+  els.dataSort.addEventListener('change', () => requestTopicData());
+  els.dataPartition.addEventListener('change', () => requestTopicData());
+  els.dataLimit.addEventListener('change', () => requestTopicData());
+  els.dataRows.addEventListener('click', (event) => {
+    const row = event.target.closest('[data-data-message-id]');
+    if (row) {
+      selectTopicDataMessage(row.dataset.dataMessageId);
+    }
+  });
+  els.dataRows.addEventListener('keydown', (event) => {
+    const button = event.target.closest('[data-select-data-message]');
+    if (!button || !['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
+      return;
+    }
+
+    const buttons = [...els.dataRows.querySelectorAll('[data-select-data-message]')];
+    const index = buttons.indexOf(button);
+    const nextIndex = event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? buttons.length - 1
+        : Math.min(
+            buttons.length - 1,
+            Math.max(0, index + (event.key === 'ArrowDown' ? 1 : -1))
+          );
+    event.preventDefault();
+    buttons.forEach((item, itemIndex) => {
+      item.tabIndex = itemIndex === nextIndex ? 0 : -1;
+    });
+    buttons[nextIndex]?.focus();
+  });
+
+  window.addEventListener('resize', renderLayoutState);
 
   document.querySelectorAll('.tab').forEach((tab) => {
     tab.addEventListener('click', () => switchTab(tab.dataset.tab));
@@ -1174,6 +2229,9 @@ function boot() {
   renderTopics();
   renderMessages();
   renderProducerHistory();
+  renderMessagingSystem();
+  renderTopicData();
+  renderLayoutState();
   bindEvents();
   if (initialProducerHistory.needsMigration) {
     syncProducerHistoryFromStorage({

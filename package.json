@@ -1,17 +1,18 @@
 {
   "name": "kafka-local-console",
   "version": "0.1.0",
-  "description": "A local Kafka producer and consumer console for macOS.",
+  "description": "A local Kafka and MQTT producer, consumer, and topic-data console.",
   "private": true,
   "type": "module",
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "check": "node --check server.js && node --check public/app.js && node --check public/producer-history.js",
+    "check": "node --check server.js && node --check server/kafka-topic-data.js && node --check server/mqtt-support.js && node --check public/app.js && node --check public/layout-state.js && node --check public/messaging-core.js && node --check public/producer-history.js",
     "test": "node --test"
   },
   "dependencies": {
     "kafkajs": "^2.2.4",
-    "kafkajs-lz4": "^2.0.0-beta.0"
+    "kafkajs-lz4": "^2.0.0-beta.0",
+    "mqtt": "^5.15.2"
   }
 }
